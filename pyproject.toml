@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pdftoc"
+version = "2.0.0"
+description = "Headless, Apple-first PDF TOC extractor, verifier, in-place writer, section reader, and chapter splitter."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "pymupdf>=1.24.0",
+    "requests>=2.31.0",
+]
+
+[project.optional-dependencies]
+windows = ["rapidocr-onnxruntime"]
+web = ["fastapi", "uvicorn"]
+dev = ["pytest>=8.0"]
+
+[project.scripts]
+pdftoc = "core.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["core*"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]

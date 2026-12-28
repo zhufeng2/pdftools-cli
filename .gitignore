@@ -19,8 +19,10 @@ wheels/
 *.egg-info/
 .installed.cfg
 *.egg
+.pytest_cache/
 
 # Virtual environments
+.venv/
 venv/
 ENV/
 env/
@@ -36,6 +38,11 @@ env/
 .DS_Store
 Thumbs.db
 
-# Project specific
-~/.pdftocwriter.json
+# Project specific & local secrets (never commit API keys)
 .claude/
+*.bak
+.env
+.env.*
+.pdftocwriter.json
+*secret*.json
+*apikey*

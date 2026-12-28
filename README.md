@@ -1,53 +1,179 @@
-# PDF 目录书签工具
+# pdftoc
 
-[![Release](https://img.shields.io/badge/release-v1.0.0-blue)](https://github.com/zhufeng2/pdftocwriter/releases/tag/v1.0.0)
+**Local-first, Apple-accelerated PDF CLI toolkit for researchers, Zotero libraries, and AI Agents.**
 
-提取、编辑并写入 PDF 文件的目录书签，支持对扫描版 PDF 进行 OCR 识别。
+Extract, verify, and write multi-level PDF bookmarks & logical `/PageLabels` **in-place in milliseconds**, scan & query your local **Zotero** library without database locks, split books into chapters with preserved sub-bookmarks, and let AI Agents read specific sections without burning tokens on full textbooks.
 
-## 功能特性
+---
 
-- **单文件工作流** —— 一次打开整本书，定位、识别、写入全程无需重新裁剪或重新选择文件
-- **内置 PDF 预览**（PySide6 / QtPdf）—— 可视化标记目录页范围
-- **自动检测目录页** 与 **自动页码偏移**（"将当前页设为正文第 1 页"）
-- 按层级自动格式化目录；支持以OCR识别方式或直接以文本形式写入目录，编辑好的目录写入 `*_toc.pdf` 副本
+## Why v2.0?
 
-## 快速开始
-### 从源码运行
+- **Zero-Bloat In-Place Writes (ms-level)**: Uses PyMuPDF `doc.saveIncr()` incremental saves (writes ~50–100+ MB scanned textbooks in ~30–75 ms without duplicating the file), with automatic same-directory hidden-temp-file + `os.replace()` atomic fallback when xref tables disallow incremental save. No `*_toc.pdf` clutter unless `-o / --output` is passed.
+- **Native-First + Apple Silicon ANE Local OCR (0 MB Extra Models)**: Reads native embedded PDF text directly when available. For scanned PDFs on macOS, automatically compiles and caches a tiny (~57 KB) Objective-C `Vision.framework` helper (`~/.cache/pdftoc/`) running on Apple Neural Engine with zero extra pip dependencies or downloaded weights. Cross-platform Windows/Linux support plugs cleanly into `RapidOcrBackend` (`pip install -e '.[windows]'`).
+- **2D Geometric TOC Parser**: Filters running headers/footers and dot leaders, splits single- and two-column TOCs (including short continuation tail pages), merges 2–3 line wrapped titles, recovers thin `'1'` page digits missed by OCR, handles Roman front-matter numerals (`iv`, `vi`, ...) and `@N` absolute pages, and avoids false positives on year ranges (`2020-2025`).
+- **Multi-Anchor Consensus Offset Voting & Verification Gate**: Samples 6–8 spread chapter anchors across the book to vote on the exact physical-vs-printed page offset, resolves Roman front-matter pages, writes PDF `/PageLabels`, and checks monotonicity & hit rate before modifying the file. Defaults to expanding Level-1 chapters (`collapse=2`) so hierarchy and expand/collapse arrows are immediately visible in Zotero / Preview.
+- **Zero-Dependency Zotero Native Integration**: Queries `~/Zotero/zotero.sqlite` read-only via Python stdlib `sqlite3` (`?immutable=1` — zero extra packages, zero database locks even while Zotero Desktop is running). Pass `zotero:<key|keyword>` directly to any command (`auto`, `outline`, `read`, `split`, `inspect`, `audit`).
+- **Token-Frugal AI Agent CLI**: Every subcommand supports `--json` compact output. `pdftoc read --section "2.1.6"` extracts only the requested section's pages on demand (via native text or local Vision OCR) so LLMs never read a 500-page book just to check one subsection.
+- **Opt-In LLM Polisher with Sparse Diff Compression & Anti-Tamper Lock**: Disabled by default (`--llm off`) for instant offline runs. When enabled (`--llm polish`), sends a compact pipe-delimited TOC and accepts only sparse diff patches (`-80%` output tokens, `~1.9 s` / `~590 tokens` on `qwen3.8-flash`), with a hard page-number lock preventing valid pages from ever being altered.
 
-**环境要求：** Python 3.10–3.14
+---
+
+## Installation
+
+Requires Python 3.10+ (macOS Apple Vision OCR uses system `clang` from Xcode Command Line Tools).
 
 ```bash
 git clone https://github.com/zhufeng2/pdftocwriter.git
 cd pdftocwriter
-pip install -r requirements.txt
-python main.py
+python3 -m venv venv
+./venv/bin/pip install -e .
+
+# Optional: Windows / Linux local OCR (RapidOCR ONNX)
+./venv/bin/pip install -e '.[windows]'
+
+# Optional: Web / FastAPI service wrapper dependencies
+./venv/bin/pip install -e '.[web]'
+
+# Optional: Dev / pytest
+./venv/bin/pip install -e '.[dev]'
 ```
 
-## 使用说明
+---
 
-1. 点击 **打开 PDF**，或将 PDF 拖入窗口。打开**整本书**，已有书签会自动加载。
-2. 在中间的预览区翻页找到目录页。点击 **自动检测目录页**，或使用 **当前页 → 起始 / 结束** 从当前浏览的页面标记范围。
-3. 输入你的 API 令牌并点击 **识别选定页** —— 仅所选的目录页会被发送进行 OCR。
-4. 在右侧编辑目录（使用 **自动格式化** 按层级缩进）。页码错误的行会以红色高亮。
-5. 翻到书的正文第一页，点击 **用当前页为正文首页**，自动计算页码偏移。
-6. 点击 **写入书签到 PDF** —— 会在原文件旁创建一个 `*_toc.pdf` 副本。
+## Quick Start & CLI Reference
 
-## API 令牌
+Every command that takes a PDF accepts a **file path**, a **single-PDF folder** (e.g. `~/Zotero/storage/WSS39PFH`), or **`zotero:<key|keyword>`**, and supports **`--json`** for programmatic / AI Agent workflows.
 
-### 获取 PaddleOCR API 令牌
+| Command | Purpose | Example |
+| --- | --- | --- |
+| `pdftoc auto` | Auto-detect TOC, vote offset, verify, and write bookmarks & `/PageLabels` in-place | `pdftoc auto book.pdf` |
+| `pdftoc zotero` | Search local Zotero PDFs read-only (no DB lock) & find books missing bookmarks | `pdftoc zotero --missing-toc --min-pages 80` |
+| `pdftoc inspect` | Show pages, size, scanned vs digital, bookmark count, and `/PageLabels` | `pdftoc inspect zotero:WSS39PFH --json` |
+| `pdftoc outline` | Print multi-level bookmark tree with inclusive physical page spans `[p.start-end]` | `pdftoc outline book.pdf --max-level 2` |
+| `pdftoc read` | Extract text only for a matched outline section (native or on-demand local OCR) | `pdftoc read book.pdf --section "2.1.6" --max-pages 2 --json` |
+| `pdftoc split` | Split PDF into per-chapter PDFs at level `L`, preserving shifted sub-bookmarks | `pdftoc split book.pdf -L 1 -d ./chapters` |
+| `pdftoc apply` | Write a manually authored/edited TOC file or stdin directly to a PDF | `pdftoc apply book.pdf --toc-file toc.txt --offset 15` |
+| `pdftoc audit` | Audit a single PDF or directory recursively for bookmark & page-label health | `pdftoc audit ~/Zotero/storage --json` |
+| `pdftoc config` | Manage local API keys (`0600` in `~/.pdftocwriter.json`, outside Git) & inspect status | `pdftoc config set-key qwen` / `pdftoc config show` |
 
-OCR 功能需要 PaddleOCR API 令牌。按以下步骤获取：
+### Common Workflows
 
-1. 访问 [PaddleOCR AI Studio](https://aistudio.baidu.com/paddleocr)
-2. 使用百度账号注册或登录
-3. 进入 API 部分，创建一个新的 API 密钥
-4. 复制你的 API 令牌
+```bash
+# 1. Pure local auto-TOC (0 network calls, in-place incremental write)
+pdftoc auto book.pdf
 
-### 使用令牌
+# Review/edit parsed TOC in $EDITOR before writing, or preview without modifying disk
+pdftoc auto book.pdf --edit
+pdftoc auto book.pdf --dry-run --json
 
-- 在应用的 **API Token** 输入框中填入你的令牌
-- 令牌保存在本地的 `~/.pdftocwriter.json`
+# Write to a separate copy, override offset, or specify TOC pages manually
+pdftoc auto book.pdf -o book_with_toc.pdf --offset 15 --toc-pages 7-15
 
-## 软件截图
-![界面截图](img/en.png)
+# 2. Native Zotero workflows (safe while Zotero Desktop is open)
+pdftoc zotero --missing-toc --min-pages 80
+pdftoc zotero "Fourier Optics" --inspect
+pdftoc auto zotero:WSS39PFH
+pdftoc outline "zotero:现代光学镜头" --max-level 2
+pdftoc read "zotero:Fourier Optics" --section "2.1.6" --max-pages 2 --json
+pdftoc split zotero:WSS39PFH -L 1 -d ./chapters
 
+# 3. Opt-in LLM OCR typo polish (locks valid page numbers against tampering)
+pdftoc auto --llm polish --llm-provider qwen zotero:WSS39PFH
+pdftoc auto --llm polish zotero:WSS39PFH   # defaults to free glm-4-flash
+```
+
+> **Note for Zotero Desktop users**: If a PDF is already open in Zotero's built-in reader when `pdftoc auto` updates it on disk, close and reopen that PDF tab once so PDF.js reloads the updated bookmark tree.
+
+---
+
+## Opt-In LLM Configuration & Benchmark
+
+For fresh installs, LLM calls are **disabled by default** (`--llm off`) so normal runs stay 100% local and fast. API keys are read strictly from environment variables or `~/.pdftocwriter.json` (`0600` owner-only permissions, outside Git — never committed to GitHub).
+
+```bash
+# Store keys locally (hidden prompt, 0600 permissions)
+pdftoc config set-key qwen   # Alibaba Cloud DashScope (default model: qwen3.8-flash)
+pdftoc config set-key glm    # Zhipu BigModel free fallback (default model: glm-4-flash)
+pdftoc config show
+```
+
+Supported providers & environment variables:
+- **`qwen`** (`DASHSCOPE_API_KEY` / `QWEN_API_KEY` or `dashscope_api_key`): Alibaba Cloud DashScope compatible endpoint (`qwen3.8-flash` default, `qwen3.7-flash`, `qwen-plus`, `qwen-turbo`). Explicitly passes `enable_thinking=false` on `qwen3*` models to avoid hidden CoT token burn.
+- **`glm`** (`ZHIPU_API_KEY` / `GLM_API_KEY` or `zhipu_api_key`): Zhipu BigModel (`glm-4-flash` default).
+- **`openai`** (`OPENAI_API_KEY` or `openai_api_key`): Standard OpenAI-compatible chat completions endpoint (customizable via `PDFTOC_LLM_BASE_URL`).
+
+### Personal Auto-Polish Default (Local Only)
+
+If you want scanned PDFs to automatically trigger fast OCR typo polishing without passing `--llm` every time (while keeping native digital PDFs at 0 ms offline), add these local preferences to `~/.pdftocwriter.json`:
+
+```json
+{
+  "default_llm_mode": "polish-scanned",
+  "llm_provider": "qwen",
+  "qwen_model": "qwen3.8-flash"
+}
+```
+
+Override anytime on the CLI with `--llm off`.
+
+### Sparse Diff Compression & Model Benchmark
+
+`polish` uses a **compact pipe-delimited input (`id|level|page|title`) + sparse diff patch output (`{"p":[[id,level,page,"fixed_title"],...]}`)** — returning *only* entries that actually need fixing — paired with a hard **page-number anti-tamper lock**. This eliminates output truncation on 300-entry books and cuts output tokens by **~80%**:
+
+| Protocol (4 adversarial cases, `qwen3.8-flash`, thinking off) | Input Tokens | Output Tokens | Total Tokens | Case 1 `polish` Latency | 5x Concurrent Burst |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Verbose JSON (echo all entries) | 2,842 | 2,368 | 5,210 | 7.24 s | 9.13 s |
+| **Compressed Sparse Diff Patch (current)** | **1,693 (-40%)** | **468 (-80%)** | **2,161 (-59%)** | **1.93 s (3.8x faster)** | **2.72 s (3.4x faster)** |
+
+Model comparison across the same 4 fault-injection cases (real Chinese optical textbook OCR typos + Greek/optical symbols, deliberate page spikes `430` & dropped digit `14`, dirty 2-column 3-line wrap + `2020-2025` year trap, Roman `iv` + missing thin `'1'`) plus a 5-way concurrent burst:
+
+| Model | Status | Accuracy (27 checks) | Case 1 `polish` (Speed / Tokens) | 5x Burst Wall Time | Cost / Book (`polish-scanned`) | Notes |
+| --- | --- | --- | --- | --- | --- | --- |
+| **`qwen3.8-flash`** | **Recommended (Paid)** | **23–25 / 27** | **1.93 s / 593 tok** | **2.72 s (5/5, 0 retry)** | ~¥0.0016–0.0055 | Best overall; restores optical symbols (`P₀, Q₀`), cleans dirty headers (`6/6` Case 3), repairs page spikes. |
+| **`qwen3.7-flash`** | **Fast Polish Option** | 21–22 / 27 | **1.84 s / 597 tok** | **2.47 s (5/5, all 10/10)** | ~¥0.0016–0.0055 | Fastest 5x burst & 6/6 perfect scores on pure typo `polish`; weaker on raw dirty-layout fallback. |
+| **`glm-4-flash`** | **Free Default Fallback** | 18 / 27 | 30.4 s (pre-diff) | 30.2 s (5/5, 0 retry) | Free | Reliable free concurrency & JSON stability; slower and weaker on domain symbols / page spikes. |
+| `qwen3.5-flash` | *Eliminated* | 22 / 27 | 6.9–9.0 s (pre-diff) | 9.3–10.7 s (5/5) | — | Slower than 3.7/3.8 and dropped chapter number prefixes in Case 4; strictly dominated. |
+| `glm-4.7-flash` | *Eliminated* | 16 / 27 | Frequent `429 / 1305` | 18.3 s (2/3 raw) / 55.1 s (serial) | — | Free tier enforces 1-concurrency with frequent `1305` overload; `thinking=disabled` failed raw page-tag parsing. |
+
+*Cost estimate for `qwen3.8-flash` based on DashScope pricing (input ¥0.8 / 1M tokens, output ¥2.7 / 1M tokens, `enable_thinking=false`): ~¥0.0016–0.0019 per ~50-entry scanned textbook (~520–610 books per ¥1), or ~¥0.0055 per ~300-entry textbook (~180 books per ¥1).*
+
+---
+
+## Architecture
+
+```text
+core/
+├── models.py              # LineBox (normalized top-left [0,1]), TocNode, OffsetResult, VerifyReport
+├── config.py              # ~/.pdftocwriter.json (0600), provider presets (glm / qwen / openai)
+├── backends/
+│   ├── base.py            # OcrBackend & LlmFallbackBackend Protocols
+│   ├── apple_vision.py    # macOS Vision.framework ANE OCR (auto-compiled & cached ObjC helper)
+│   ├── rapid_ocr.py       # Cross-platform Windows/Linux RapidOCR ONNX backend
+│   ├── glm_llm.py         # OpenAI-compatible sparse-diff polisher & fallback with retry/semaphore
+│   └── registry.py        # Platform-aware backend resolution
+├── toc_parser.py          # 2D geometric noise filter, 1/2-column splitter, wrap merger, hierarchy rules
+├── offset_verifier.py     # Multi-anchor consensus offset voting, Roman resolution, verification gate
+├── pdf_engine.py          # PyMuPDF native text, TOC detection, incremental/atomic write, split, read, audit
+├── zotero.py              # Zero-dependency read-only Zotero SQLite resolver (?immutable=1)
+├── service.py             # Stateless PdfTocService (shared by CLI and future FastAPI/Web adapters)
+└── cli.py                 # pdftoc CLI entry point
+tests/                     # Hermetic pytest suite (21 tests, zero external network required)
+```
+
+---
+
+## Development & Testing
+
+```bash
+./venv/bin/pytest tests -v
+```
+
+All unit tests run hermetically (isolated from `~/.pdftocwriter.json` and API keys) in `<1 s`.
+
+---
+
+## Roadmap
+
+- Heading inference (`pdftoc infer`) for TOC-less short academic papers using font-size/boldness/section-numbering heuristics.
+- Searchable invisible OCR text layer overlay (`pdftoc ocr-layer`) for scanned PDFs.
+- FastAPI / Web service wrapper directly mounting stateless `PdfTocService`.

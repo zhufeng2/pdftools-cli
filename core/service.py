@@ -1,0 +1,472 @@
+"""Stateless PdfTocService layer shared by CLI and future Web/FastAPI adapters."""
+from __future__ import annotations
+
+import time
+from pathlib import Path
+from typing import Any, Callable
+
+import pymupdf
+
+from core.backends.base import LlmFallbackBackend, OcrBackend
+from core.backends.registry import get_default_ocr_backend, get_llm_backend
+from core.config import get_default_llm_mode
+from core.models import LineBox, OffsetResult, TocNode
+from core.offset_verifier import (
+    apply_offset_to_nodes,
+    auto_detect_offset,
+    resolve_roman_pages,
+    verify_toc,
+)
+from core.pdf_engine import (
+    audit_pdf,
+    detect_toc_pages,
+    get_outline,
+    get_pages_lines,
+    has_native_text_layer,
+    read_section_text,
+    split_pdf_by_level,
+    write_bookmarks_and_labels,
+)
+from core.toc_parser import (
+    format_toc_text,
+    normalize_toc_levels,
+    parse_toc_boxes,
+    parse_toc_text,
+)
+
+
+def _resolve_pdf_path(pdf_path: str | Path) -> Path:
+    """Resolve a PDF file path, handling zotero:<key|query>, ~, single-PDF folders, and soft-wrapped paths."""
+    raw = str(pdf_path).strip()
+    if raw.lower().startswith("zotero:"):
+        from core.zotero import resolve_zotero_pdf
+
+        return resolve_zotero_pdf(raw[len("zotero:") :])
+
+    p = Path(raw).expanduser()
+    if not p.exists() and ("\n" in raw or "\r" in raw):
+        parts = [line.strip() for line in raw.splitlines() if line.strip()]
+        for joined in ("".join(parts), " ".join(parts)):
+            cand = Path(joined).expanduser()
+            if cand.exists():
+                p = cand
+                break
+    if p.is_dir():
+        pdfs = sorted(f for f in p.iterdir() if f.is_file() and f.suffix.lower() == ".pdf")
+        if len(pdfs) == 1:
+            return pdfs[0].resolve()
+        raise FileNotFoundError(f"Expected a single PDF in directory {p}, found {len(pdfs)}")
+    p = p.resolve()
+    if not p.is_file():
+        raise FileNotFoundError(f"PDF file not found: {p}")
+    return p
+
+
+class PdfTocService:
+    """Stateless orchestrator for PDF TOC extraction, verification, writing, reading, and splitting."""
+
+    def __init__(
+        self,
+        *,
+        ocr_backend: OcrBackend | None = None,
+        llm_backend: LlmFallbackBackend | None = None,
+    ) -> None:
+        self._ocr_backend = ocr_backend
+        self._llm_backend = llm_backend
+
+    def _get_ocr(self) -> OcrBackend:
+        if self._ocr_backend is None:
+            self._ocr_backend = get_default_ocr_backend()
+        return self._ocr_backend
+
+    def _get_llm(
+        self,
+        *,
+        provider: str | None = None,
+        model: str | None = None,
+        fallback_model: str | None = None,
+    ) -> LlmFallbackBackend:
+        if self._llm_backend is not None and provider is None and model is None and fallback_model is None:
+            return self._llm_backend
+        if provider is None and model is None and fallback_model is None:
+            self._llm_backend = get_llm_backend()
+            return self._llm_backend
+        return get_llm_backend(provider=provider, model=model, fallback_model=fallback_model)
+
+    def inspect(self, pdf_path: str | Path) -> dict[str, Any]:
+        """Inspect PDF metadata, native text availability, existing outline, and page labels."""
+        p = _resolve_pdf_path(pdf_path)
+        with pymupdf.open(str(p)) as doc:
+            total_pages = len(doc)
+            native = has_native_text_layer(doc, list(range(1, min(20, total_pages) + 1)))
+            raw_toc = doc.get_toc()
+            page_labels = doc.get_page_labels()
+            can_incr = bool(doc.can_save_incrementally())
+            meta = dict(doc.metadata or {})
+
+        return {
+            "pdf_path": str(p),
+            "file_size_bytes": p.stat().st_size,
+            "total_pages": total_pages,
+            "is_scanned": not native,
+            "can_save_incrementally": can_incr,
+            "bookmark_count": len(raw_toc),
+            "page_labels": page_labels,
+            "title": meta.get("title", ""),
+            "author": meta.get("author", ""),
+        }
+
+    def outline(self, pdf_path: str | Path, *, max_level: int | None = None) -> dict[str, Any]:
+        """Return structured PDF outline with inclusive [pdf_page, pdf_end] spans."""
+        p = _resolve_pdf_path(pdf_path)
+        nodes, total_pages = get_outline(p, max_level=max_level)
+        return {
+            "pdf_path": str(p),
+            "total_pages": total_pages,
+            "max_level": max_level,
+            "count": len(nodes),
+            "entries": [n.to_dict() for n in nodes],
+        }
+
+    def read(
+        self,
+        pdf_path: str | Path,
+        *,
+        section: str,
+        max_pages: int = 10,
+    ) -> dict[str, Any]:
+        """Read text only for pages belonging to a matched outline section."""
+        p = _resolve_pdf_path(pdf_path)
+        with pymupdf.open(str(p)) as doc:
+            native = has_native_text_layer(doc, list(range(1, min(15, len(doc)) + 1)))
+        ocr = None if native else self._get_ocr()
+        return read_section_text(p, section, max_pages=max_pages, ocr_backend=ocr)
+
+    def split(
+        self,
+        pdf_path: str | Path,
+        *,
+        level: int = 1,
+        output_dir: str | Path | None = None,
+    ) -> dict[str, Any]:
+        """Split PDF into per-chapter PDFs at the requested outline level, preserving sub-bookmarks."""
+        p = _resolve_pdf_path(pdf_path)
+        return split_pdf_by_level(p, level=level, output_dir=output_dir)
+
+    def apply(
+        self,
+        pdf_path: str | Path,
+        *,
+        toc_text: str,
+        offset: int = 0,
+        output_path: str | Path | None = None,
+        write_page_labels: bool = True,
+    ) -> dict[str, Any]:
+        """Apply manually authored/edited TOC text directly to a PDF."""
+        p = _resolve_pdf_path(pdf_path)
+        with pymupdf.open(str(p)) as doc:
+            total_pages = len(doc)
+
+        nodes = parse_toc_text(toc_text)
+        if not nodes:
+            raise ValueError("No valid TOC entries found in provided text")
+
+        apply_offset_to_nodes(nodes, offset, total_pages)
+        offset_res = OffsetResult(offset=offset, confidence="high", method="manual")
+        report = verify_toc(nodes, offset_result=offset_res, total_pages=total_pages)
+        if report.out_of_range_issues:
+            first = report.out_of_range_issues[0]
+            raise ValueError(
+                f"Out-of-range page for '{first['title']}': pdf_page={first['pdf_page']} (1..{total_pages})"
+            )
+
+        write_info = write_bookmarks_and_labels(
+            p,
+            nodes,
+            offset=offset,
+            output_path=output_path,
+            write_page_labels=write_page_labels,
+        )
+        return {
+            "status": "written",
+            "pdf_path": str(p),
+            "offset": offset,
+            "entry_count": len(nodes),
+            "verification": report.to_dict(),
+            "write": write_info,
+        }
+
+    def audit(self, target_path: str | Path) -> dict[str, Any]:
+        """Audit a single PDF or all PDFs recursively under a directory."""
+        raw = str(target_path).strip()
+        if raw.lower().startswith("zotero:"):
+            return audit_pdf(_resolve_pdf_path(raw))
+        p = Path(raw).expanduser().resolve()
+        if p.is_file():
+            return audit_pdf(p)
+        if not p.is_dir():
+            raise FileNotFoundError(f"Path not found: {p}")
+
+        pdfs = sorted(p.rglob("*.pdf"))
+        reports = [audit_pdf(pdf) for pdf in pdfs]
+        healthy_count = sum(1 for r in reports if r["healthy"])
+        return {
+            "directory": str(p),
+            "total_pdfs": len(reports),
+            "healthy_pdfs": healthy_count,
+            "unhealthy_pdfs": len(reports) - healthy_count,
+            "results": reports,
+        }
+
+    def zotero_list(
+        self,
+        *,
+        query: str | None = None,
+        zotero_dir: str | Path | None = None,
+        min_pages: int | None = None,
+        missing_toc_only: bool = False,
+        inspect_pdfs: bool = False,
+        limit: int = 50,
+    ) -> dict[str, Any]:
+        """List or search local Zotero PDF attachments read-only without locking Zotero."""
+        from core.zotero import find_zotero_dir, list_zotero_pdfs
+
+        zdir = find_zotero_dir(zotero_dir)
+        items = list_zotero_pdfs(
+            query=query,
+            zotero_dir=zdir,
+            min_pages=min_pages,
+            missing_toc_only=missing_toc_only,
+            inspect_pdfs=inspect_pdfs,
+            limit=limit,
+        )
+        return {
+            "zotero_dir": str(zdir),
+            "query": query,
+            "count": len(items),
+            "items": items,
+        }
+
+    def auto(
+        self,
+        pdf_path: str | Path,
+        *,
+        output_path: str | Path | None = None,
+        offset: int | None = None,
+        toc_pages: tuple[int, int] | None = None,
+        llm_mode: str | None = None,
+        llm_provider: str | None = None,
+        llm_model: str | None = None,
+        llm_fallback_model: str | None = None,
+        dry_run: bool = False,
+        force: bool = False,
+        write_page_labels: bool = True,
+        edit_callback: Callable[[str], str] | None = None,
+    ) -> dict[str, Any]:
+        """End-to-end automated TOC detection, OCR/extraction, offset voting, verification, and write-back."""
+        t_start = time.perf_counter()
+        p = _resolve_pdf_path(pdf_path)
+
+        with pymupdf.open(str(p)) as doc:
+            total_pages = len(doc)
+            is_scanned = not has_native_text_layer(doc, list(range(1, min(25, total_pages) + 1)))
+
+        resolved_llm_mode = (llm_mode or get_default_llm_mode(default="off")).strip().lower()
+        if resolved_llm_mode == "polish-scanned":
+            resolved_llm_mode = "polish" if is_scanned else "off"
+
+        ocr = self._get_ocr() if is_scanned else None
+        cached_fast_boxes: dict[int, list[LineBox]] = {}
+        roman_anchors: dict[int, int] = {}
+
+        # Step 1: Locate TOC page range
+        if toc_pages is not None:
+            toc_start, toc_end = int(toc_pages[0]), int(toc_pages[1])
+            if not (1 <= toc_start <= toc_end <= total_pages):
+                raise ValueError(f"Invalid --toc-pages range {toc_start}-{toc_end} for {total_pages}-page PDF")
+        else:
+            det = detect_toc_pages(p, ocr_backend=ocr)
+            if not det["found"]:
+                raise RuntimeError(
+                    "Could not automatically locate TOC pages in the first 35 pages. "
+                    "Pass --toc-pages START-END explicitly."
+                )
+            toc_start = int(det["start_page"])
+            toc_end = int(det["end_page"])
+            roman_anchors = dict(det.get("roman_anchors", {}))
+            cached_fast_boxes = dict(det.get("cached_fast_boxes", {}))
+
+        # Step 2: High-accuracy extraction on TOC pages ONLY
+        toc_page_list = list(range(toc_start, toc_end + 1))
+        toc_boxes, extraction_source = get_pages_lines(
+            p,
+            toc_page_list,
+            ocr_backend=ocr,
+            fast=False,
+        )
+
+        # Step 3: Parse TOC geometry -> TocNodes (LLM is opt-in or user-configured via ~/.pdftocwriter.json)
+        llm_used = False
+        llm_model_used: str | None = None
+        llm_usage: dict[str, int] = {}
+        flat_toc_boxes = [b for pg in sorted(toc_boxes.keys()) for b in toc_boxes[pg]]
+
+        if resolved_llm_mode == "always":
+            llm = self._get_llm(provider=llm_provider, model=llm_model, fallback_model=llm_fallback_model)
+            nodes = llm.refine_toc_lines(flat_toc_boxes, total_pages=total_pages)
+            llm_used = True
+            llm_model_used = getattr(llm, "last_model_used", llm.name)
+            llm_usage = dict(getattr(llm, "last_usage", {}) or {})
+        else:
+            nodes = parse_toc_boxes(toc_boxes)
+
+        if not nodes and resolved_llm_mode in ("auto", "polish"):
+            llm = self._get_llm(provider=llm_provider, model=llm_model, fallback_model=llm_fallback_model)
+            if llm.is_available():
+                nodes = llm.refine_toc_lines(flat_toc_boxes, total_pages=total_pages)
+                llm_used = True
+                llm_model_used = getattr(llm, "last_model_used", llm.name)
+                llm_usage = dict(getattr(llm, "last_usage", {}) or {})
+
+        if not nodes:
+            raise RuntimeError(f"No TOC entries could be parsed from pages {toc_start}-{toc_end}")
+
+        # Step 4: Offset consensus voting (or manual override)
+        if offset is not None:
+            offset_res = OffsetResult(offset=int(offset), confidence="high", method="manual")
+        else:
+            offset_res = auto_detect_offset(
+                p,
+                nodes,
+                toc_end=toc_end,
+                total_pages=total_pages,
+                ocr_backend=ocr,
+                cached_boxes=cached_fast_boxes,
+            )
+
+        # Resolve Roman front-matter pages and apply body offset
+        roman_start_page = resolve_roman_pages(
+            p,
+            nodes,
+            toc_start=toc_start,
+            body_offset=offset_res.offset,
+            roman_anchors=roman_anchors,
+            ocr_backend=ocr,
+            cached_boxes=cached_fast_boxes,
+        )
+        apply_offset_to_nodes(nodes, offset_res.offset, total_pages)
+        report = verify_toc(nodes, offset_result=offset_res, total_pages=total_pages)
+
+        # Opt-in LLM fallback when local parser has low confidence or heavy anomalies
+        if (
+            resolved_llm_mode in ("auto", "polish")
+            and not llm_used
+            and (report.confidence == "low" or len(report.monotonicity_issues) >= 3)
+        ):
+            llm = self._get_llm(provider=llm_provider, model=llm_model, fallback_model=llm_fallback_model)
+            if llm.is_available():
+                refined = llm.refine_toc_lines(
+                    flat_toc_boxes,
+                    total_pages=total_pages,
+                    hint=f"Detected offset={offset_res.offset}; local parser warnings={report.warnings}",
+                )
+                if refined:
+                    resolve_roman_pages(
+                        p,
+                        refined,
+                        toc_start=toc_start,
+                        body_offset=offset_res.offset,
+                        roman_anchors=roman_anchors,
+                        ocr_backend=ocr,
+                        cached_boxes=cached_fast_boxes,
+                    )
+                    apply_offset_to_nodes(refined, offset_res.offset, total_pages)
+                    refined_report = verify_toc(refined, offset_result=offset_res, total_pages=total_pages)
+                    if refined_report.ok or len(refined_report.monotonicity_issues) < len(report.monotonicity_issues):
+                        nodes = refined
+                        report = refined_report
+                        llm_used = True
+                        llm_model_used = getattr(llm, "last_model_used", llm.name)
+                        llm_usage = dict(getattr(llm, "last_usage", {}) or {})
+
+        # Opt-in polish mode: fix OCR typos & minor hierarchy errors while strictly protecting valid pages
+        if resolved_llm_mode == "polish" and not llm_used:
+            llm = self._get_llm(provider=llm_provider, model=llm_model, fallback_model=llm_fallback_model)
+            if llm.is_available():
+                polished = llm.polish_toc_nodes(
+                    nodes,
+                    total_pages=total_pages,
+                    hint=f"Book offset={offset_res.offset}, scanned={is_scanned}",
+                )
+                if polished and len(polished) >= max(1, int(len(nodes) * 0.85)):
+                    resolve_roman_pages(
+                        p,
+                        polished,
+                        toc_start=toc_start,
+                        body_offset=offset_res.offset,
+                        roman_anchors=roman_anchors,
+                        ocr_backend=ocr,
+                        cached_boxes=cached_fast_boxes,
+                    )
+                    apply_offset_to_nodes(polished, offset_res.offset, total_pages)
+                    pol_report = verify_toc(polished, offset_result=offset_res, total_pages=total_pages)
+                    if not pol_report.out_of_range_issues and len(pol_report.monotonicity_issues) <= len(
+                        report.monotonicity_issues
+                    ):
+                        nodes = polished
+                        report = pol_report
+                        llm_used = True
+                        llm_model_used = getattr(llm, "last_model_used", llm.name)
+                        llm_usage = dict(getattr(llm, "last_usage", {}) or {})
+
+        # Step 5: Optional interactive editor hook (--edit)
+        if edit_callback is not None:
+            header = (
+                f"# pdftoc editable outline for {p.name}\n"
+                f"# TOC pages: {toc_start}-{toc_end}, offset: {offset_res.offset}\n"
+                f"# Syntax: indent for level; trailing 'N' adds offset; '@N' is absolute PDF page\n"
+            )
+            edited_text = edit_callback(header + format_toc_text(nodes))
+            nodes = parse_toc_text(edited_text)
+            apply_offset_to_nodes(nodes, offset_res.offset, total_pages)
+            report = verify_toc(nodes, offset_result=offset_res, total_pages=total_pages)
+
+        normalize_toc_levels(nodes)
+
+        # Step 6: Write back (unless --dry-run or blocked by low confidence without --force)
+        write_info: dict[str, Any] | None = None
+        if dry_run:
+            status = "dry_run"
+        elif report.out_of_range_issues:
+            status = "aborted_out_of_range"
+        elif not report.ok and not force:
+            status = "aborted_low_confidence"
+        else:
+            write_info = write_bookmarks_and_labels(
+                p,
+                nodes,
+                offset=offset_res.offset,
+                output_path=output_path,
+                write_page_labels=write_page_labels,
+                roman_start_page=roman_start_page,
+            )
+            status = "written"
+
+        total_ms = round((time.perf_counter() - t_start) * 1000.0, 2)
+        return {
+            "status": status,
+            "pdf_path": str(p),
+            "total_pages": total_pages,
+            "is_scanned": is_scanned,
+            "extraction_source": extraction_source,
+            "llm_used": llm_used,
+            "llm_model": llm_model_used,
+            "llm_usage": llm_usage,
+            "toc_pages": [toc_start, toc_end],
+            "entry_count": len(nodes),
+            "offset": offset_res.to_dict(),
+            "verification": report.to_dict(),
+            "write": write_info,
+            "elapsed_ms": total_ms,
+            "sample_entries": [n.to_dict() for n in nodes[:8]],
+        }

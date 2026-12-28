@@ -1,4 +1,5 @@
-from ui.qt_app import run
+"""Direct CLI entry point forwarding to core.cli:main."""
+from core.cli import main
 
 if __name__ == "__main__":
-    run()
+    raise SystemExit(main())
