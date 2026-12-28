@@ -205,11 +205,39 @@ def test_qwen_provider_auto_inference_and_dashscope_routing(monkeypatch: pytest.
     assert res[0].title == "第1章 引言"
 
 
-def test_llm_token_budget_guard_blocks_oversized_payload() -> None:
-    backend = GlmLlmBackend(api_key="sk-test", model="qwen3.8-flash", max_input_tokens=500)
+def test_llm_token_budget_guard_prompts_and_respects_confirmation(monkeypatch: pytest.MonkeyPatch) -> None:
     huge_nodes = [
-        TocNode(level=2, title=f"1.{i} Very long repeated optical engineering section title", book_page=i)
+        TocNode(level=2, title=f"1.{i} 光学镜头优化设计测试长标题", book_page=i)
         for i in range(1, 80)
     ]
+
+    # 1. Declined confirmation blocks the API call cleanly
+    declined = GlmLlmBackend(
+        api_key="sk-test",
+        model="qwen3.8-flash",
+        max_input_tokens=500,
+        confirm_callback=lambda est, cap, m: False,
+    )
     with pytest.raises(TokenBudgetExceededError):
-        backend.polish_toc_nodes(huge_nodes, total_pages=800)
+        declined.polish_toc_nodes(huge_nodes, total_pages=800)
+
+    # 2. Approved confirmation proceeds cleanly
+    seen_prompt: list[tuple[int, int, str]] = []
+
+    class _OkResp:
+        status_code = 200
+        text = ""
+
+        def json(self) -> dict[str, Any]:
+            return {"choices": [{"message": {"content": '{"p":[]}'}}], "usage": {"prompt_tokens": 1000, "completion_tokens": 5, "total_tokens": 1005}}
+
+    monkeypatch.setattr("requests.post", lambda *a, **kw: _OkResp())
+    approved = GlmLlmBackend(
+        api_key="sk-test",
+        model="qwen3.8-flash",
+        max_input_tokens=500,
+        confirm_callback=lambda est, cap, m: (seen_prompt.append((est, cap, m)) or True),
+    )
+    out = approved.polish_toc_nodes(huge_nodes, total_pages=800)
+    assert len(out) == len(huge_nodes)
+    assert len(seen_prompt) == 1 and seen_prompt[0][0] > 500 and seen_prompt[0][2] == "qwen3.8-flash"

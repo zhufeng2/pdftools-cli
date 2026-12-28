@@ -6,7 +6,7 @@
 - **Native-First + Apple Silicon ANE OCR**: Reads native text layers directly; on scanned macOS PDFs, compiles and caches a 57 KB `Vision.framework` Objective-C helper (0 MB extra weights). Plugs into `RapidOCR` on Windows/Linux.
 - **Zero-Lock Zotero Integration**: Queries `~/Zotero/zotero.sqlite` read-only (`sqlite3 ?immutable=1`, 0 extra dependencies) while Zotero Desktop is open. Pass `zotero:<key|keyword>` to any subcommand.
 - **Token-Frugal AI Agent CLI**: Every command outputs `--json`; `read --section "2.1.6"` extracts only that subsection's pages on demand, and `split` divides books into chapter PDFs with shifted sub-bookmarks.
-- **Sparse-Diff LLM Compression & Cost Guard (~¥0.0016/book)**: Offline by default (`--llm off`). Opt-in sparse-diff polishing cuts output tokens by **80%** (`3.8x` faster, ~590 tok / 1.9 s on `qwen3.8-flash`), enforces a hard **6,000-token input budget cap**, locks valid page numbers against tampering, and auto-escalates unusual publisher layouts to compact LLM parsing.
+- **Sparse-Diff LLM Compression & Token Confirmation Guard (~¥0.0016/book)**: Offline by default (`--llm off`). Opt-in sparse-diff polishing cuts output tokens by **80%** (`3.8x` faster, ~590 tok / 1.9 s on `qwen3.8-flash`), prompts for manual confirmation whenever estimated input exceeds a configurable threshold (`--max-llm-tokens`, default 6,000; `-y` to auto-approve; `0` for unlimited), locks valid page numbers against tampering, and auto-escalates unusual publisher layouts via a 5-signal quality gate.
 
 ---
 
@@ -86,7 +86,7 @@ Optional personal auto-polish preference in `~/.pdftools-cli.json` (polishes sca
 
 1. **Pipe-Delimited Input (`-40%` input tokens)**: Sends `id|level|page|title` instead of repeated JSON keys; structural fallback pre-assembles reading-order lines (`indent|text`) to cut raw coordinate spam by ~70%.
 2. **Sparse Diff Patch Output (`-80%` output tokens, `3.8x` faster)**: Returns **only modified entries** (`{"p":[[id,level,page,"fixed_title"],...]}`), eliminating output truncation on 300-entry books.
-3. **Thinking-Off + Hard 6,000-Token Cap + Page Lock**: Forces `enable_thinking=false` on `qwen3*` models, rejects oversized inputs before sending so token spend can never explode, and locks every valid `book_page` locally.
+3. **Thinking-Off + Configurable Token Confirmation + Page Lock**: Forces `enable_thinking=false` on `qwen3*` models, prompts `[y/N]` with estimated tokens/cost if input exceeds `--max-llm-tokens` (default 6,000; override via `--max-llm-tokens N`, `0` for unlimited, or `-y/--yes`), and locks every valid `book_page` locally.
 
 | Protocol (`qwen3.8-flash`, 4 adversarial cases) | Input Tokens | Output Tokens | Total Tokens | Case 1 `polish` Latency | 5x Concurrent Burst |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -127,7 +127,7 @@ core/
 ├── offset_verifier.py     # Multi-anchor consensus offset voting & closed-loop verification
 ├── pdf_engine.py          # PyMuPDF native text, TOC detection, saveIncr/atomic write, split, read, audit
 ├── zotero.py              # Zero-dependency read-only Zotero SQLite resolver (?immutable=1)
-├── service.py             # Stateless PdfTocService (CLI + future FastAPI/Web) + 4-signal quality gate
+├── service.py             # Stateless PdfTocService (CLI + future FastAPI/Web) + 5-signal quality gate
 └── cli.py                 # pdftools-cli entry point
 ```
 

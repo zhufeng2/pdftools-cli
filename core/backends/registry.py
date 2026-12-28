@@ -33,6 +33,8 @@ def get_llm_backend(
     provider: str | None = None,
     model: str | None = None,
     fallback_model: str | None = None,
+    max_input_tokens: int | None = None,
+    confirm_callback=None,
 ) -> LlmFallbackBackend:
     """Return the configured opt-in LLM backend (default: Zhipu glm-4-flash; optional: Qwen/OpenAI)."""
     return GlmLlmBackend(
@@ -40,4 +42,6 @@ def get_llm_backend(
         provider=provider,
         model=model,
         fallback_model=fallback_model,
+        max_input_tokens=max_input_tokens,
+        confirm_callback=confirm_callback,
     )

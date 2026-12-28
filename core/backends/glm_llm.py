@@ -6,7 +6,7 @@ import random
 import re
 import threading
 import time
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 
 import requests
 
@@ -14,6 +14,7 @@ from core.config import (
     PROVIDER_PRESETS,
     get_llm_base_url,
     get_llm_model,
+    get_max_llm_tokens,
     get_provider_api_key,
     infer_llm_provider,
 )
@@ -51,15 +52,20 @@ _REFINE_SYSTEM_PROMPT = (
 )
 
 DEFAULT_MAX_INPUT_TOKENS = 6000
+_CJK_CHAR_RE = re.compile(r"[\u4e00-\u9fff]")
 
 
 class TokenBudgetExceededError(RuntimeError):
-    """Raised when an LLM request would exceed the configured input token safety budget."""
+    """Raised when an LLM request exceeds the configured input token threshold without confirmation."""
 
 
 def _estimate_tokens(text: str) -> int:
-    """Conservative upper-bound token estimate for mixed CJK/English TOC text."""
-    return max(1, (len(text) + 1) // 2)
+    """CJK-aware token estimate (~1.0 tok/CJK char, ~0.35 tok/ASCII char)."""
+    if not text:
+        return 0
+    cjk = len(_CJK_CHAR_RE.findall(text))
+    other = len(text) - cjk
+    return max(1, int(cjk * 1.0 + other * 0.35))
 
 _POLISH_SYSTEM_PROMPT = (
     "Proofread book TOC lines (format: id|level|page|title; page prefixed 'r' is Roman).\n"
@@ -167,7 +173,8 @@ class GlmLlmBackend:
         timeout: tuple[float, float] = (8.0, 60.0),
         max_concurrency: int | None = None,
         max_retries: int = 3,
-        max_input_tokens: int = DEFAULT_MAX_INPUT_TOKENS,
+        max_input_tokens: int | None = None,
+        confirm_callback: Callable[[int, int, str], bool] | None = None,
         thinking: bool = False,
     ) -> None:
         self.provider = infer_llm_provider(provider=provider, model=model)
@@ -179,7 +186,12 @@ class GlmLlmBackend:
         self._timeout = timeout
         self._max_concurrency = max_concurrency
         self._max_retries = max(0, int(max_retries))
-        self._max_input_tokens = max(500, int(max_input_tokens))
+        self._max_input_tokens = (
+            max(0, int(max_input_tokens))
+            if max_input_tokens is not None
+            else get_max_llm_tokens(default=DEFAULT_MAX_INPUT_TOKENS)
+        )
+        self._confirm_callback = confirm_callback
         self._thinking = bool(thinking)
         self.last_model_used: str = self.model
         self.last_retry_count: int = 0
@@ -210,10 +222,15 @@ class GlmLlmBackend:
             )
 
         est_in = _estimate_tokens(system_prompt) + _estimate_tokens(user_content)
-        if est_in > self._max_input_tokens:
-            raise TokenBudgetExceededError(
-                f"Estimated LLM input ({est_in} tokens) exceeds safety budget ({self._max_input_tokens} tokens)"
-            )
+        if self._max_input_tokens > 0 and est_in > self._max_input_tokens:
+            approved = False
+            if self._confirm_callback is not None:
+                approved = bool(self._confirm_callback(est_in, self._max_input_tokens, model))
+            if not approved:
+                raise TokenBudgetExceededError(
+                    f"Skipped LLM: estimated ~{est_in} input tokens exceeds threshold {self._max_input_tokens} "
+                    f"(approve interactively, or pass --yes / --max-llm-tokens)"
+                )
 
         conc = self._max_concurrency or _default_concurrency_for_model(model)
         sem = _get_model_semaphore(model, conc)

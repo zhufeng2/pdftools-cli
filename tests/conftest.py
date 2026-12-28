@@ -17,6 +17,7 @@ def _isolate_local_user_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
         "PDFTOOLS_LLM_PROVIDER",
         "PDFTOOLS_LLM_MODEL",
         "PDFTOOLS_LLM_BASE_URL",
+        "PDFTOOLS_MAX_LLM_TOKENS",
         "ZHIPU_API_KEY",
         "GLM_API_KEY",
         "BIGMODEL_API_KEY",

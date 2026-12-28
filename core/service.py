@@ -119,13 +119,34 @@ class PdfTocService:
         provider: str | None = None,
         model: str | None = None,
         fallback_model: str | None = None,
+        max_input_tokens: int | None = None,
+        confirm_callback: Callable[[int, int, str], bool] | None = None,
     ) -> LlmFallbackBackend:
-        if self._llm_backend is not None and provider is None and model is None and fallback_model is None:
+        if (
+            self._llm_backend is not None
+            and provider is None
+            and model is None
+            and fallback_model is None
+            and max_input_tokens is None
+            and confirm_callback is None
+        ):
             return self._llm_backend
-        if provider is None and model is None and fallback_model is None:
+        if (
+            provider is None
+            and model is None
+            and fallback_model is None
+            and max_input_tokens is None
+            and confirm_callback is None
+        ):
             self._llm_backend = get_llm_backend()
             return self._llm_backend
-        return get_llm_backend(provider=provider, model=model, fallback_model=fallback_model)
+        return get_llm_backend(
+            provider=provider,
+            model=model,
+            fallback_model=fallback_model,
+            max_input_tokens=max_input_tokens,
+            confirm_callback=confirm_callback,
+        )
 
     def inspect(self, pdf_path: str | Path) -> dict[str, Any]:
         """Inspect PDF metadata, native text availability, existing outline, and page labels."""
@@ -292,6 +313,8 @@ class PdfTocService:
         llm_provider: str | None = None,
         llm_model: str | None = None,
         llm_fallback_model: str | None = None,
+        max_llm_tokens: int | None = None,
+        llm_confirm_callback: Callable[[int, int, str], bool] | None = None,
         dry_run: bool = False,
         force: bool = False,
         write_page_labels: bool = True,
@@ -360,7 +383,13 @@ class PdfTocService:
             )
 
         if raw_llm_mode == "always":
-            llm = self._get_llm(provider=llm_provider, model=llm_model, fallback_model=llm_fallback_model)
+            llm = self._get_llm(
+                provider=llm_provider,
+                model=llm_model,
+                fallback_model=llm_fallback_model,
+                max_input_tokens=max_llm_tokens,
+                confirm_callback=llm_confirm_callback,
+            )
             nodes = _invoke_refine(llm)
             llm_used = True
             llm_model_used = getattr(llm, "last_model_used", llm.name)
@@ -369,7 +398,13 @@ class PdfTocService:
             nodes = parse_toc_boxes(toc_boxes)
 
         if not nodes and llm_enabled:
-            llm = self._get_llm(provider=llm_provider, model=llm_model, fallback_model=llm_fallback_model)
+            llm = self._get_llm(
+                provider=llm_provider,
+                model=llm_model,
+                fallback_model=llm_fallback_model,
+                max_input_tokens=max_llm_tokens,
+                confirm_callback=llm_confirm_callback,
+            )
             if llm.is_available():
                 try:
                     nodes = _invoke_refine(llm)
@@ -409,10 +444,16 @@ class PdfTocService:
         apply_offset_to_nodes(nodes, offset_res.offset, total_pages)
         report = verify_toc(nodes, offset_result=offset_res, total_pages=total_pages)
 
-        # Structural quality gate: escalate messy/unseen publisher layouts to token-capped LLM refine
+        # 5-signal structural quality gate: escalate messy/unseen publisher layouts to LLM refine
         red_flags = _structural_red_flags(nodes, report, total_pages)
         if llm_enabled and not llm_used and red_flags:
-            llm = self._get_llm(provider=llm_provider, model=llm_model, fallback_model=llm_fallback_model)
+            llm = self._get_llm(
+                provider=llm_provider,
+                model=llm_model,
+                fallback_model=llm_fallback_model,
+                max_input_tokens=max_llm_tokens,
+                confirm_callback=llm_confirm_callback,
+            )
             if llm.is_available():
                 try:
                     refined = _invoke_refine(
@@ -447,9 +488,15 @@ class PdfTocService:
                         llm_model_used = getattr(llm, "last_model_used", llm.name)
                         llm_usage = dict(getattr(llm, "last_usage", {}) or {})
 
-        # Sparse-diff polish mode: fix OCR typos on clean parsed structures with token budget protection
+        # Sparse-diff polish mode: fix OCR typos on clean parsed structures with token confirmation guard
         if want_polish and not llm_used:
-            llm = self._get_llm(provider=llm_provider, model=llm_model, fallback_model=llm_fallback_model)
+            llm = self._get_llm(
+                provider=llm_provider,
+                model=llm_model,
+                fallback_model=llm_fallback_model,
+                max_input_tokens=max_llm_tokens,
+                confirm_callback=llm_confirm_callback,
+            )
             if llm.is_available():
                 try:
                     polished = llm.polish_toc_nodes(

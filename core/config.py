@@ -76,6 +76,18 @@ def get_default_llm_mode(default: str = "off", config_path: Path | None = None) 
     return default
 
 
+def get_max_llm_tokens(default: int = 6000, config_path: Path | None = None) -> int:
+    """Return soft input-token confirmation threshold (0 disables prompt)."""
+    env_val = os.environ.get("PDFTOOLS_MAX_LLM_TOKENS", "").strip()
+    if env_val.isdigit():
+        return int(env_val)
+    cfg = load_config(config_path)
+    val = cfg.get("max_llm_tokens")
+    if isinstance(val, int) and val >= 0:
+        return val
+    return default
+
+
 def infer_llm_provider(
     provider: str | None = None,
     model: str | None = None,

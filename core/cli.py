@@ -34,6 +34,20 @@ def _parse_page_range(spec: str) -> tuple[int, int]:
     return single, single
 
 
+def _confirm_over_budget(est_tokens: int, threshold: int, model: str) -> bool:
+    if not sys.stdin.isatty():
+        return False
+    est_in_cost = est_tokens * 0.8 / 1_000_000
+    try:
+        ans = input(
+            f"[LLM Token Confirm] Estimated ~{est_tokens} input tokens (~¥{est_in_cost:.4f} input on {model}) "
+            f"exceeds threshold {threshold}. Continue? [y/N]: "
+        )
+    except EOFError:
+        return False
+    return ans.strip().lower() in ("y", "yes")
+
+
 def _open_in_editor(initial_text: str) -> str:
     editor = os.environ.get("VISUAL") or os.environ.get("EDITOR") or "vi"
     fd, tmp_name = tempfile.mkstemp(prefix="pdftools_edit_", suffix=".txt")
@@ -210,6 +224,18 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional fallback model on rate/concurrency limits",
     )
+    p_auto.add_argument(
+        "--max-llm-tokens",
+        type=int,
+        default=None,
+        help="Soft input-token confirmation threshold before calling LLM (default: 6000; 0 = unlimited)",
+    )
+    p_auto.add_argument(
+        "-y",
+        "--yes",
+        action="store_true",
+        help="Auto-approve LLM calls that exceed --max-llm-tokens without prompting",
+    )
     p_auto.add_argument("--edit", action="store_true", help="Review/edit parsed TOC in $EDITOR before writing")
     p_auto.add_argument("--dry-run", action="store_true", help="Extract and verify without modifying PDF")
     p_auto.add_argument("--force", action="store_true", help="Write bookmarks even if verification confidence is low")
@@ -287,6 +313,7 @@ def main(argv: Sequence[str] | None = None, *, service: PdfTocService | None = N
         if args.command == "auto":
             toc_range = _parse_page_range(args.toc_pages) if args.toc_pages else None
             edit_cb = _open_in_editor if args.edit else None
+            confirm_cb = (lambda *_: True) if args.yes else (None if args.json else _confirm_over_budget)
             data = svc.auto(
                 args.pdf,
                 output_path=args.output,
@@ -296,6 +323,8 @@ def main(argv: Sequence[str] | None = None, *, service: PdfTocService | None = N
                 llm_provider=args.llm_provider,
                 llm_model=args.llm_model,
                 llm_fallback_model=args.llm_fallback_model,
+                max_llm_tokens=args.max_llm_tokens,
+                llm_confirm_callback=confirm_cb,
                 dry_run=args.dry_run,
                 force=args.force,
                 write_page_labels=not args.no_page_labels,
