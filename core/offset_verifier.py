@@ -317,6 +317,7 @@ def resolve_roman_pages(
     nodes: Sequence[TocNode],
     *,
     toc_start: int,
+    toc_end: int | None = None,
     body_offset: int,
     roman_anchors: dict[int, int] | None = None,
     ocr_backend: OcrBackend | None = None,
@@ -337,8 +338,10 @@ def resolve_roman_pages(
     if not roman_nodes:
         return (inferred_roman_offset + 1) if inferred_roman_offset is not None else None
 
-    front_limit = max(1, min(toc_start, body_offset))
-    front_pages = list(range(1, front_limit + 1))
+    eff_toc_end = toc_end if toc_end is not None else toc_start
+    front_limit = max(1, body_offset)
+    # Search all non-TOC front-matter pages (both before TOC like Preface and after TOC like Glossary)
+    front_pages = [p for p in range(1, front_limit + 1) if not (toc_start <= p <= eff_toc_end)]
     page_cache: dict[int, list[LineBox]] = dict(cached_boxes or {})
     missing = [p for p in front_pages if p not in page_cache]
     if missing:
@@ -352,6 +355,14 @@ def resolve_roman_pages(
         page_cache.update(fetched)
 
     for node in roman_nodes:
+        # First verify exact inferred Roman offset candidate if available
+        if inferred_roman_offset is not None and node.book_page is not None:
+            cand_p = node.book_page + inferred_roman_offset
+            if cand_p in front_pages and heading_match_score(node.title, page_cache.get(cand_p, [])) >= 0.55:
+                node.pdf_page = cand_p
+                node.is_absolute = True
+                continue
+
         best_p = None
         best_s = 0.0
         for p in front_pages:
