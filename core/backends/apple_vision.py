@@ -215,7 +215,7 @@ int main(int argc, const char * argv[]) {
         size_t totalPages = CGPDFDocumentGetNumberOfPages(doc);
 
         NSArray<NSString *> *languages = @[@"zh-Hans", @"zh-Hant", @"en-US"];
-        const char *langEnv = getenv("PDFTOC_VISION_LANGS");
+        const char *langEnv = getenv("PDFTOOLS_VISION_LANGS");
         if (langEnv && strlen(langEnv) > 0) {
             NSString *raw = [NSString stringWithUTF8String:langEnv];
             NSArray<NSString *> *parts = [raw componentsSeparatedByString:@","];
@@ -317,8 +317,8 @@ def _source_hash() -> str:
 
 def _resolve_cache_dir() -> Path:
     candidates = [
-        Path.home() / ".cache" / "pdftoc",
-        Path(tempfile.gettempdir()) / "pdftoc_cache",
+        Path.home() / ".cache" / "pdftools-cli",
+        Path(tempfile.gettempdir()) / "pdftools_cli_cache",
     ]
     for candidate in candidates:
         try:
@@ -417,7 +417,7 @@ class AppleVisionOcrBackend:
 
         env = os.environ.copy()
         if languages:
-            env["PDFTOC_VISION_LANGS"] = ",".join(languages)
+            env["PDFTOOLS_VISION_LANGS"] = ",".join(languages)
 
         proc = subprocess.run(cmd, capture_output=True, text=True, env=env, check=False)
         if proc.returncode != 0:

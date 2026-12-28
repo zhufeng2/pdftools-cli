@@ -29,7 +29,7 @@ class RapidOcrBackend:
         except ImportError as exc:
             raise RuntimeError(
                 "RapidOcrBackend requires 'rapidocr-onnxruntime'. "
-                "Install via: pip install 'pdftoc[windows]'"
+                "Install via: pip install 'pdftools-cli[windows]'"
             ) from exc
         self._engine = RapidOCR()
         return self._engine

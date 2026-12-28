@@ -43,6 +43,7 @@ Thumbs.db
 *.bak
 .env
 .env.*
+.pdftools-cli.json
 .pdftocwriter.json
 *secret*.json
 *apikey*

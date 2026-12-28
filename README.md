@@ -1,4 +1,4 @@
-# pdftoc
+# pdftools-cli
 
 **Local-first, Apple-accelerated PDF CLI toolkit for researchers, Zotero libraries, and AI Agents.**
 
@@ -9,11 +9,11 @@ Extract, verify, and write multi-level PDF bookmarks & logical `/PageLabels` **i
 ## Why v2.0?
 
 - **Zero-Bloat In-Place Writes (ms-level)**: Uses PyMuPDF `doc.saveIncr()` incremental saves (writes ~50–100+ MB scanned textbooks in ~30–75 ms without duplicating the file), with automatic same-directory hidden-temp-file + `os.replace()` atomic fallback when xref tables disallow incremental save. No `*_toc.pdf` clutter unless `-o / --output` is passed.
-- **Native-First + Apple Silicon ANE Local OCR (0 MB Extra Models)**: Reads native embedded PDF text directly when available. For scanned PDFs on macOS, automatically compiles and caches a tiny (~57 KB) Objective-C `Vision.framework` helper (`~/.cache/pdftoc/`) running on Apple Neural Engine with zero extra pip dependencies or downloaded weights. Cross-platform Windows/Linux support plugs cleanly into `RapidOcrBackend` (`pip install -e '.[windows]'`).
+- **Native-First + Apple Silicon ANE Local OCR (0 MB Extra Models)**: Reads native embedded PDF text directly when available. For scanned PDFs on macOS, automatically compiles and caches a tiny (~57 KB) Objective-C `Vision.framework` helper (`~/.cache/pdftools-cli/`) running on Apple Neural Engine with zero extra pip dependencies or downloaded weights. Cross-platform Windows/Linux support plugs cleanly into `RapidOcrBackend` (`pip install -e '.[windows]'`).
 - **2D Geometric TOC Parser**: Filters running headers/footers and dot leaders, splits single- and two-column TOCs (including short continuation tail pages), merges 2–3 line wrapped titles, recovers thin `'1'` page digits missed by OCR, handles Roman front-matter numerals (`iv`, `vi`, ...) and `@N` absolute pages, and avoids false positives on year ranges (`2020-2025`).
 - **Multi-Anchor Consensus Offset Voting & Verification Gate**: Samples 6–8 spread chapter anchors across the book to vote on the exact physical-vs-printed page offset, resolves Roman front-matter pages, writes PDF `/PageLabels`, and checks monotonicity & hit rate before modifying the file. Defaults to expanding Level-1 chapters (`collapse=2`) so hierarchy and expand/collapse arrows are immediately visible in Zotero / Preview.
 - **Zero-Dependency Zotero Native Integration**: Queries `~/Zotero/zotero.sqlite` read-only via Python stdlib `sqlite3` (`?immutable=1` — zero extra packages, zero database locks even while Zotero Desktop is running). Pass `zotero:<key|keyword>` directly to any command (`auto`, `outline`, `read`, `split`, `inspect`, `audit`).
-- **Token-Frugal AI Agent CLI**: Every subcommand supports `--json` compact output. `pdftoc read --section "2.1.6"` extracts only the requested section's pages on demand (via native text or local Vision OCR) so LLMs never read a 500-page book just to check one subsection.
+- **Token-Frugal AI Agent CLI**: Every subcommand supports `--json` compact output. `pdftools-cli read --section "2.1.6"` extracts only the requested section's pages on demand (via native text or local Vision OCR) so LLMs never read a 500-page book just to check one subsection.
 - **Sparse-Diff LLM Compression & Ultra-Low Cost (~¥0.0016/book)**: Disabled by default (`--llm off`) for instant offline runs. When enabled (`--llm polish` / `polish-scanned`), replaces verbose JSON echoing with a **pipe-delimited input + sparse diff patch protocol** (`-40%` input tokens, **`-80%` output tokens**, **`3.8x` faster**, and zero truncation risk on 300-entry books) plus a hard **page-number anti-tamper lock**. With `qwen3.8-flash` (`enable_thinking=false`), polishing a full scanned textbook costs **~¥0.0016–0.0019 (~520–610 books per ¥1)** in ~1.9 s.
 
 ---
@@ -23,8 +23,8 @@ Extract, verify, and write multi-level PDF bookmarks & logical `/PageLabels` **i
 Requires Python 3.10+ (macOS Apple Vision OCR uses system `clang` from Xcode Command Line Tools).
 
 ```bash
-git clone https://github.com/zhufeng2/pdftocwriter.git
-cd pdftocwriter
+git clone https://github.com/zhufeng2/pdftools-cli.git
+cd pdftools-cli
 python3 -m venv venv
 ./venv/bin/pip install -e .
 
@@ -46,65 +46,65 @@ Every command that takes a PDF accepts a **file path**, a **single-PDF folder** 
 
 | Command | Purpose | Example |
 | --- | --- | --- |
-| `pdftoc auto` | Auto-detect TOC, vote offset, verify, and write bookmarks & `/PageLabels` in-place | `pdftoc auto book.pdf` |
-| `pdftoc zotero` | Search local Zotero PDFs read-only (no DB lock) & find books missing bookmarks | `pdftoc zotero --missing-toc --min-pages 80` |
-| `pdftoc inspect` | Show pages, size, scanned vs digital, bookmark count, and `/PageLabels` | `pdftoc inspect zotero:WSS39PFH --json` |
-| `pdftoc outline` | Print multi-level bookmark tree with inclusive physical page spans `[p.start-end]` | `pdftoc outline book.pdf --max-level 2` |
-| `pdftoc read` | Extract text only for a matched outline section (native or on-demand local OCR) | `pdftoc read book.pdf --section "2.1.6" --max-pages 2 --json` |
-| `pdftoc split` | Split PDF into per-chapter PDFs at level `L`, preserving shifted sub-bookmarks | `pdftoc split book.pdf -L 1 -d ./chapters` |
-| `pdftoc apply` | Write a manually authored/edited TOC file or stdin directly to a PDF | `pdftoc apply book.pdf --toc-file toc.txt --offset 15` |
-| `pdftoc audit` | Audit a single PDF or directory recursively for bookmark & page-label health | `pdftoc audit ~/Zotero/storage --json` |
-| `pdftoc config` | Manage local API keys (`0600` in `~/.pdftocwriter.json`, outside Git) & inspect status | `pdftoc config set-key qwen` / `pdftoc config show` |
+| `pdftools-cli auto` | Auto-detect TOC, vote offset, verify, and write bookmarks & `/PageLabels` in-place | `pdftools-cli auto book.pdf` |
+| `pdftools-cli zotero` | Search local Zotero PDFs read-only (no DB lock) & find books missing bookmarks | `pdftools-cli zotero --missing-toc --min-pages 80` |
+| `pdftools-cli inspect` | Show pages, size, scanned vs digital, bookmark count, and `/PageLabels` | `pdftools-cli inspect zotero:WSS39PFH --json` |
+| `pdftools-cli outline` | Print multi-level bookmark tree with inclusive physical page spans `[p.start-end]` | `pdftools-cli outline book.pdf --max-level 2` |
+| `pdftools-cli read` | Extract text only for a matched outline section (native or on-demand local OCR) | `pdftools-cli read book.pdf --section "2.1.6" --max-pages 2 --json` |
+| `pdftools-cli split` | Split PDF into per-chapter PDFs at level `L`, preserving shifted sub-bookmarks | `pdftools-cli split book.pdf -L 1 -d ./chapters` |
+| `pdftools-cli apply` | Write a manually authored/edited TOC file or stdin directly to a PDF | `pdftools-cli apply book.pdf --toc-file toc.txt --offset 15` |
+| `pdftools-cli audit` | Audit a single PDF or directory recursively for bookmark & page-label health | `pdftools-cli audit ~/Zotero/storage --json` |
+| `pdftools-cli config` | Manage local API keys (`0600` in `~/.pdftools-cli.json`, outside Git) & inspect status | `pdftools-cli config set-key qwen` / `pdftools-cli config show` |
 
 ### Common Workflows
 
 ```bash
 # 1. Pure local auto-TOC (0 network calls, in-place incremental write)
-pdftoc auto book.pdf
+pdftools-cli auto book.pdf
 
 # Review/edit parsed TOC in $EDITOR before writing, or preview without modifying disk
-pdftoc auto book.pdf --edit
-pdftoc auto book.pdf --dry-run --json
+pdftools-cli auto book.pdf --edit
+pdftools-cli auto book.pdf --dry-run --json
 
 # Write to a separate copy, override offset, or specify TOC pages manually
-pdftoc auto book.pdf -o book_with_toc.pdf --offset 15 --toc-pages 7-15
+pdftools-cli auto book.pdf -o book_with_toc.pdf --offset 15 --toc-pages 7-15
 
 # 2. Native Zotero workflows (safe while Zotero Desktop is open)
-pdftoc zotero --missing-toc --min-pages 80
-pdftoc zotero "Fourier Optics" --inspect
-pdftoc auto zotero:WSS39PFH
-pdftoc outline "zotero:现代光学镜头" --max-level 2
-pdftoc read "zotero:Fourier Optics" --section "2.1.6" --max-pages 2 --json
-pdftoc split zotero:WSS39PFH -L 1 -d ./chapters
+pdftools-cli zotero --missing-toc --min-pages 80
+pdftools-cli zotero "Fourier Optics" --inspect
+pdftools-cli auto zotero:WSS39PFH
+pdftools-cli outline "zotero:现代光学镜头" --max-level 2
+pdftools-cli read "zotero:Fourier Optics" --section "2.1.6" --max-pages 2 --json
+pdftools-cli split zotero:WSS39PFH -L 1 -d ./chapters
 
 # 3. Opt-in LLM OCR typo polish (locks valid page numbers against tampering)
-pdftoc auto --llm polish --llm-provider qwen zotero:WSS39PFH
-pdftoc auto --llm polish zotero:WSS39PFH   # defaults to free glm-4-flash
+pdftools-cli auto --llm polish --llm-provider qwen zotero:WSS39PFH
+pdftools-cli auto --llm polish zotero:WSS39PFH   # defaults to free glm-4-flash
 ```
 
-> **Note for Zotero Desktop users**: If a PDF is already open in Zotero's built-in reader when `pdftoc auto` updates it on disk, close and reopen that PDF tab once so PDF.js reloads the updated bookmark tree.
+> **Note for Zotero Desktop users**: If a PDF is already open in Zotero's built-in reader when `pdftools-cli auto` updates it on disk, close and reopen that PDF tab once so PDF.js reloads the updated bookmark tree.
 
 ---
 
 ## Opt-In LLM Configuration & Benchmark
 
-For fresh installs, LLM calls are **disabled by default** (`--llm off`) so normal runs stay 100% local and fast. API keys are read strictly from environment variables or `~/.pdftocwriter.json` (`0600` owner-only permissions, outside Git — never committed to GitHub).
+For fresh installs, LLM calls are **disabled by default** (`--llm off`) so normal runs stay 100% local and fast. API keys are read strictly from environment variables or `~/.pdftools-cli.json` (`0600` owner-only permissions, outside Git — never committed to GitHub).
 
 ```bash
 # Store keys locally (hidden prompt, 0600 permissions)
-pdftoc config set-key qwen   # Alibaba Cloud DashScope (default model: qwen3.8-flash)
-pdftoc config set-key glm    # Zhipu BigModel free fallback (default model: glm-4-flash)
-pdftoc config show
+pdftools-cli config set-key qwen   # Alibaba Cloud DashScope (default model: qwen3.8-flash)
+pdftools-cli config set-key glm    # Zhipu BigModel free fallback (default model: glm-4-flash)
+pdftools-cli config show
 ```
 
 Supported providers & environment variables:
 - **`qwen`** (`DASHSCOPE_API_KEY` / `QWEN_API_KEY` or `dashscope_api_key`): Alibaba Cloud DashScope compatible endpoint (`qwen3.8-flash` default, `qwen3.7-flash`, `qwen-plus`, `qwen-turbo`). Explicitly passes `enable_thinking=false` on `qwen3*` models to avoid hidden CoT token burn.
 - **`glm`** (`ZHIPU_API_KEY` / `GLM_API_KEY` or `zhipu_api_key`): Zhipu BigModel (`glm-4-flash` default).
-- **`openai`** (`OPENAI_API_KEY` or `openai_api_key`): Standard OpenAI-compatible chat completions endpoint (customizable via `PDFTOC_LLM_BASE_URL`).
+- **`openai`** (`OPENAI_API_KEY` or `openai_api_key`): Standard OpenAI-compatible chat completions endpoint (customizable via `PDFTOOLS_LLM_BASE_URL`).
 
 ### Personal Auto-Polish Default (Local Only)
 
-If you want scanned PDFs to automatically trigger fast OCR typo polishing without passing `--llm` every time (while keeping native digital PDFs at 0 ms offline), add these local preferences to `~/.pdftocwriter.json`:
+If you want scanned PDFs to automatically trigger fast OCR typo polishing without passing `--llm` every time (while keeping native digital PDFs at 0 ms offline), add these local preferences to `~/.pdftools-cli.json`:
 
 ```json
 {
@@ -118,7 +118,7 @@ Override anytime on the CLI with `--llm off`.
 
 ### Sparse-Diff Compression Algorithm, Token Usage & Real-World Cost
 
-Naive LLM TOC correction sends verbose JSON objects and forces the model to echo every entry back — wasting tokens, taking 7–15+ seconds, and risking output truncation on 300-entry textbooks. `pdftoc` solves this with a 3-layer **Sparse-Diff Compression Protocol** (`core/backends/glm_llm.py`):
+Naive LLM TOC correction sends verbose JSON objects and forces the model to echo every entry back — wasting tokens, taking 7–15+ seconds, and risking output truncation on 300-entry textbooks. `pdftools-cli` solves this with a 3-layer **Sparse-Diff Compression Protocol** (`core/backends/glm_llm.py`):
 
 1. **Pipe-Delimited Input (`-40%` input tokens)**: Strips repeated JSON keys and sends 1 compact line per entry (`id|level|page|title`, using `r` prefix for Roman pages):
    ```text
@@ -166,7 +166,7 @@ Tested on the same 4 fault-injection cases (real Chinese optical textbook OCR ty
 ```text
 core/
 ├── models.py              # LineBox (normalized top-left [0,1]), TocNode, OffsetResult, VerifyReport
-├── config.py              # ~/.pdftocwriter.json (0600), provider presets (glm / qwen / openai)
+├── config.py              # ~/.pdftools-cli.json (0600), provider presets (glm / qwen / openai)
 ├── backends/
 │   ├── base.py            # OcrBackend & LlmFallbackBackend Protocols
 │   ├── apple_vision.py    # macOS Vision.framework ANE OCR (auto-compiled & cached ObjC helper)
@@ -178,7 +178,7 @@ core/
 ├── pdf_engine.py          # PyMuPDF native text, TOC detection, incremental/atomic write, split, read, audit
 ├── zotero.py              # Zero-dependency read-only Zotero SQLite resolver (?immutable=1)
 ├── service.py             # Stateless PdfTocService (shared by CLI and future FastAPI/Web adapters)
-└── cli.py                 # pdftoc CLI entry point
+└── cli.py                 # pdftools-cli CLI entry point
 tests/                     # Hermetic pytest suite (21 tests, zero external network required)
 ```
 
@@ -190,12 +190,12 @@ tests/                     # Hermetic pytest suite (21 tests, zero external netw
 ./venv/bin/pytest tests -v
 ```
 
-All unit tests run hermetically (isolated from `~/.pdftocwriter.json` and API keys) in `<1 s`.
+All unit tests run hermetically (isolated from `~/.pdftools-cli.json` and API keys) in `<1 s`.
 
 ---
 
 ## Roadmap
 
-- Heading inference (`pdftoc infer`) for TOC-less short academic papers using font-size/boldness/section-numbering heuristics.
-- Searchable invisible OCR text layer overlay (`pdftoc ocr-layer`) for scanned PDFs.
+- Heading inference (`pdftools-cli infer`) for TOC-less short academic papers using font-size/boldness/section-numbering heuristics.
+- Searchable invisible OCR text layer overlay (`pdftools-cli ocr-layer`) for scanned PDFs.
 - FastAPI / Web service wrapper directly mounting stateless `PdfTocService`.

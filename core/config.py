@@ -1,4 +1,4 @@
-"""Local user configuration management (~/.pdftocwriter.json)."""
+"""Local user configuration management (~/.pdftools-cli.json)."""
 from __future__ import annotations
 
 import json
@@ -7,7 +7,7 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-CONFIG_PATH = Path.home() / ".pdftocwriter.json"
+CONFIG_PATH = Path.home() / ".pdftools-cli.json"
 
 
 def load_config(path: Path | None = None) -> dict[str, Any]:
@@ -27,7 +27,7 @@ def save_config(data: dict[str, Any], path: Path | None = None) -> Path:
     """Atomically write JSON configuration with owner-only permissions (0600)."""
     target = path or CONFIG_PATH
     target.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=".pdftocwriter.", suffix=".tmp", dir=str(target.parent))
+    fd, tmp_name = tempfile.mkstemp(prefix=".pdftools-cli.", suffix=".tmp", dir=str(target.parent))
     tmp_path = Path(tmp_name)
     try:
         os.chmod(tmp_path, 0o600)
@@ -65,8 +65,8 @@ PROVIDER_PRESETS: dict[str, dict[str, Any]] = {
 
 
 def get_default_llm_mode(default: str = "off", config_path: Path | None = None) -> str:
-    """Return personal default LLM mode from PDFTOC_LLM_MODE or ~/.pdftocwriter.json (public default: off)."""
-    env_mode = os.environ.get("PDFTOC_LLM_MODE", "").strip().lower()
+    """Return personal default LLM mode from PDFTOOLS_LLM_MODE or ~/.pdftools-cli.json (public default: off)."""
+    env_mode = os.environ.get("PDFTOOLS_LLM_MODE", "").strip().lower()
     if env_mode:
         return env_mode
     cfg = load_config(config_path)
@@ -92,7 +92,7 @@ def infer_llm_provider(
             return "glm"
         if low.startswith(("gpt-", "o1", "o3", "o4")):
             return "openai"
-    env_prov = os.environ.get("PDFTOC_LLM_PROVIDER", "").strip().lower()
+    env_prov = os.environ.get("PDFTOOLS_LLM_PROVIDER", "").strip().lower()
     if env_prov:
         return env_prov
     cfg = load_config(config_path)
@@ -103,7 +103,7 @@ def infer_llm_provider(
 
 
 def get_provider_api_key(provider: str = "glm", config_path: Path | None = None) -> str | None:
-    """Return API key for the requested provider strictly from local env vars or ~/.pdftocwriter.json."""
+    """Return API key for the requested provider strictly from local env vars or ~/.pdftools-cli.json."""
     preset = PROVIDER_PRESETS.get(provider.lower(), PROVIDER_PRESETS["openai"])
     for env_name in preset["env_keys"]:
         env_key = os.environ.get(env_name, "").strip()
@@ -131,13 +131,13 @@ def get_llm_model(
     """Return configured model name for the requested provider."""
     preset = PROVIDER_PRESETS.get(provider.lower(), PROVIDER_PRESETS["glm"])
     if provider.lower() == "qwen":
-        env_names = ("DASHSCOPE_MODEL", "QWEN_MODEL", "PDFTOC_LLM_MODEL")
+        env_names = ("DASHSCOPE_MODEL", "QWEN_MODEL", "PDFTOOLS_LLM_MODEL")
         cfg_names = ("qwen_model", "dashscope_model")
     elif provider.lower() == "glm":
-        env_names = ("ZHIPU_MODEL", "GLM_MODEL", "PDFTOC_LLM_MODEL")
+        env_names = ("ZHIPU_MODEL", "GLM_MODEL", "PDFTOOLS_LLM_MODEL")
         cfg_names = ("zhipu_model", "llm_model")
     else:
-        env_names = ("OPENAI_MODEL", "PDFTOC_LLM_MODEL")
+        env_names = ("OPENAI_MODEL", "PDFTOOLS_LLM_MODEL")
         cfg_names = ("openai_model", "llm_model")
 
     for env_name in env_names:
@@ -161,13 +161,13 @@ def get_llm_base_url(
     """Return configured OpenAI-compatible chat completions URL for the requested provider."""
     preset = PROVIDER_PRESETS.get(provider.lower(), PROVIDER_PRESETS["glm"])
     if provider.lower() == "qwen":
-        env_names = ("DASHSCOPE_BASE_URL", "QWEN_BASE_URL", "PDFTOC_LLM_BASE_URL")
+        env_names = ("DASHSCOPE_BASE_URL", "QWEN_BASE_URL", "PDFTOOLS_LLM_BASE_URL")
         cfg_names = ("qwen_base_url", "dashscope_base_url")
     elif provider.lower() == "glm":
-        env_names = ("ZHIPU_BASE_URL", "GLM_BASE_URL", "PDFTOC_LLM_BASE_URL")
+        env_names = ("ZHIPU_BASE_URL", "GLM_BASE_URL", "PDFTOOLS_LLM_BASE_URL")
         cfg_names = ("zhipu_base_url", "llm_base_url")
     else:
-        env_names = ("OPENAI_BASE_URL", "PDFTOC_LLM_BASE_URL")
+        env_names = ("OPENAI_BASE_URL", "PDFTOOLS_LLM_BASE_URL")
         cfg_names = ("openai_base_url", "llm_base_url")
 
     for env_name in env_names:

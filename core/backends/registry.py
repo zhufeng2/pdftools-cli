@@ -23,7 +23,7 @@ def get_default_ocr_backend() -> OcrBackend:
             "No local OCR backend available on macOS: clang (Xcode Command Line Tools) is required for Vision.framework"
         )
     raise RuntimeError(
-        "No local OCR backend available. Install rapidocr-onnxruntime: pip install 'pdftoc[windows]'"
+        "No local OCR backend available. Install rapidocr-onnxruntime: pip install 'pdftools-cli[windows]'"
     )
 
 

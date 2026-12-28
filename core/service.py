@@ -305,7 +305,7 @@ class PdfTocService:
             fast=False,
         )
 
-        # Step 3: Parse TOC geometry -> TocNodes (LLM is opt-in or user-configured via ~/.pdftocwriter.json)
+        # Step 3: Parse TOC geometry -> TocNodes (LLM is opt-in or user-configured via ~/.pdftools-cli.json)
         llm_used = False
         llm_model_used: str | None = None
         llm_usage: dict[str, int] = {}
@@ -422,7 +422,7 @@ class PdfTocService:
         # Step 5: Optional interactive editor hook (--edit)
         if edit_callback is not None:
             header = (
-                f"# pdftoc editable outline for {p.name}\n"
+                f"# pdftools-cli editable outline for {p.name}\n"
                 f"# TOC pages: {toc_start}-{toc_end}, offset: {offset_res.offset}\n"
                 f"# Syntax: indent for level; trailing 'N' adds offset; '@N' is absolute PDF page\n"
             )

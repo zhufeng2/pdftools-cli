@@ -522,7 +522,7 @@ def read_section_text(
     """Extract text ONLY for the pages belonging to a matched outline section."""
     nodes, total_pages = get_outline(pdf_path)
     if not nodes:
-        raise ValueError("PDF has no bookmarks/outline. Run 'pdftoc auto' first.")
+        raise ValueError("PDF has no bookmarks/outline. Run 'pdftools-cli auto' first.")
 
     target = _match_section_node(nodes, section_query)
     if target is None:
@@ -578,7 +578,7 @@ def split_pdf_by_level(
     src = Path(pdf_path).resolve()
     nodes, total_pages = get_outline(src)
     if not nodes:
-        raise ValueError("PDF has no bookmarks/outline to split by. Run 'pdftoc auto' first.")
+        raise ValueError("PDF has no bookmarks/outline to split by. Run 'pdftools-cli auto' first.")
 
     out_dir = Path(output_dir).resolve() if output_dir else src.parent / f"{src.stem}_chapters"
     out_dir.mkdir(parents=True, exist_ok=True)

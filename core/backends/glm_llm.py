@@ -193,7 +193,7 @@ class GlmLlmBackend:
             cfg_hint = preset["cfg_keys"][0]
             raise RuntimeError(
                 f"LLM API key for provider '{self.provider}' not configured. "
-                f"Set {env_hint} or save {cfg_hint} in ~/.pdftocwriter.json"
+                f"Set {env_hint} or save {cfg_hint} in ~/.pdftools-cli.json"
             )
 
         conc = self._max_concurrency or _default_concurrency_for_model(model)

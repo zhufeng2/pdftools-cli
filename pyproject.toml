@@ -3,9 +3,9 @@ requires = ["setuptools>=68.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "pdftoc"
+name = "pdftools-cli"
 version = "2.0.0"
-description = "Headless, Apple-first PDF TOC extractor, verifier, in-place writer, section reader, and chapter splitter."
+description = "Local-first, Apple-accelerated PDF CLI toolkit: TOC extraction, in-place writing, Zotero integration, section reading, and chapter splitting."
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
@@ -19,7 +19,7 @@ web = ["fastapi", "uvicorn"]
 dev = ["pytest>=8.0"]
 
 [project.scripts]
-pdftoc = "core.cli:main"
+pdftools-cli = "core.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["core*"]

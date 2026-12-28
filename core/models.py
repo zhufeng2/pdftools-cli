@@ -1,4 +1,4 @@
-"""Core data models for pdftoc."""
+"""Core data models for pdftools-cli."""
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field

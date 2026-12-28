@@ -1,4 +1,4 @@
-"""Token-frugal headless CLI entry point for pdftoc."""
+"""Token-frugal headless CLI entry point for pdftools-cli."""
 from __future__ import annotations
 
 import argparse
@@ -36,7 +36,7 @@ def _parse_page_range(spec: str) -> tuple[int, int]:
 
 def _open_in_editor(initial_text: str) -> str:
     editor = os.environ.get("VISUAL") or os.environ.get("EDITOR") or "vi"
-    fd, tmp_name = tempfile.mkstemp(prefix="pdftoc_edit_", suffix=".txt")
+    fd, tmp_name = tempfile.mkstemp(prefix="pdftools_edit_", suffix=".txt")
     tmp_path = Path(tmp_name)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
@@ -176,8 +176,8 @@ def _print_zotero(data: dict[str, Any]) -> None:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="pdftoc",
-        description="Headless, local-first PDF TOC extractor, verifier, writer, reader, and splitter.",
+        prog="pdftools-cli",
+        description="Local-first PDF CLI toolkit: TOC extractor, verifier, in-place writer, Zotero integration, reader, and splitter.",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -191,7 +191,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--llm",
         choices=("off", "polish", "polish-scanned", "auto", "always", "never"),
         default=None,
-        help="LLM policy (default: ~/.pdftocwriter.json default_llm_mode or 'off'). "
+        help="LLM policy (default: ~/.pdftools-cli.json default_llm_mode or 'off'). "
         "Use polish, polish-scanned, auto, always, or off",
     )
     p_auto.add_argument(
@@ -268,7 +268,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_zot.add_argument("--json", action="store_true", help="Emit compact JSON summary")
 
     # config
-    p_cfg = sub.add_parser("config", help="Manage local API keys in ~/.pdftocwriter.json (0600, outside git)")
+    p_cfg = sub.add_parser("config", help="Manage local API keys in ~/.pdftools-cli.json (0600, outside git)")
     cfg_sub = p_cfg.add_subparsers(dest="cfg_action", required=True)
     p_set = cfg_sub.add_parser("set-key", help="Prompt and save an API key locally for glm, qwen, or openai")
     p_set.add_argument("provider", choices=("glm", "qwen", "openai"), help="LLM provider name")
