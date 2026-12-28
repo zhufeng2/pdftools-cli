@@ -43,12 +43,23 @@ _SEMAPHORE_LOCK = threading.Lock()
 _MODEL_SEMAPHORES: dict[tuple[str, int], threading.Semaphore] = {}
 
 _REFINE_SYSTEM_PROMPT = (
-    "Parse book TOC OCR lines (format: imgP x y xr text) into clean TOC entries.\n"
+    "Parse book TOC lines (indent_tier|text or imgP x y xr text) into clean TOC entries.\n"
     "Rules: merge wrapped titles; drop running headers/footers/Contents/目录 banners; fix OCR typos; "
     "level 1=Part/Ch/Preface/Appendix/Ref, 2=1.1/附录A, 3=1.1.1 (no >+1 jump; year ranges like 2020-2025 are NOT section numbers); "
     "keep printed chapter/section numbers; page=int for Arabic (monotonic, <=total_pages, fix OCR spikes/missing '1') or lowercase Roman string like \"iv\".\n"
     "Output minified single-line JSON ONLY: {\"e\":[[level,\"title\",page],...]}"
 )
+
+DEFAULT_MAX_INPUT_TOKENS = 6000
+
+
+class TokenBudgetExceededError(RuntimeError):
+    """Raised when an LLM request would exceed the configured input token safety budget."""
+
+
+def _estimate_tokens(text: str) -> int:
+    """Conservative upper-bound token estimate for mixed CJK/English TOC text."""
+    return max(1, (len(text) + 1) // 2)
 
 _POLISH_SYSTEM_PROMPT = (
     "Proofread book TOC lines (format: id|level|page|title; page prefixed 'r' is Roman).\n"
@@ -156,6 +167,7 @@ class GlmLlmBackend:
         timeout: tuple[float, float] = (8.0, 60.0),
         max_concurrency: int | None = None,
         max_retries: int = 3,
+        max_input_tokens: int = DEFAULT_MAX_INPUT_TOKENS,
         thinking: bool = False,
     ) -> None:
         self.provider = infer_llm_provider(provider=provider, model=model)
@@ -167,6 +179,7 @@ class GlmLlmBackend:
         self._timeout = timeout
         self._max_concurrency = max_concurrency
         self._max_retries = max(0, int(max_retries))
+        self._max_input_tokens = max(500, int(max_input_tokens))
         self._thinking = bool(thinking)
         self.last_model_used: str = self.model
         self.last_retry_count: int = 0
@@ -194,6 +207,12 @@ class GlmLlmBackend:
             raise RuntimeError(
                 f"LLM API key for provider '{self.provider}' not configured. "
                 f"Set {env_hint} or save {cfg_hint} in ~/.pdftools-cli.json"
+            )
+
+        est_in = _estimate_tokens(system_prompt) + _estimate_tokens(user_content)
+        if est_in > self._max_input_tokens:
+            raise TokenBudgetExceededError(
+                f"Estimated LLM input ({est_in} tokens) exceeds safety budget ({self._max_input_tokens} tokens)"
             )
 
         conc = self._max_concurrency or _default_concurrency_for_model(model)
@@ -311,26 +330,7 @@ class GlmLlmBackend:
                 )
             raise
 
-    def refine_toc_lines(
-        self,
-        lines: Sequence[LineBox],
-        *,
-        total_pages: int,
-        hint: str = "",
-    ) -> list[TocNode]:
-        compact_lines = [
-            f"img{b.page} {b.x:.2f} {b.y:.2f} {b.x_right:.2f} {b.text}"
-            for b in lines
-        ]
-        user_content = (
-            f"total_pages={total_pages}\n"
-            + (f"hint={hint}\n" if hint else "")
-            + "\n".join(compact_lines)
-        )
-        parsed = self._call_with_optional_fallback(
-            system_prompt=_REFINE_SYSTEM_PROMPT,
-            user_content=user_content,
-        )
+    def _decode_refined_payload(self, parsed: dict[str, Any]) -> list[TocNode]:
         nodes: list[TocNode] = []
 
         # Compact tuple format: {"e": [[level, title, page_or_roman], ...]}
@@ -403,6 +403,47 @@ class GlmLlmBackend:
                 )
             )
         return nodes
+
+    def refine_compact_lines(
+        self,
+        compact_lines: Sequence[str],
+        *,
+        total_pages: int,
+        hint: str = "",
+    ) -> list[TocNode]:
+        """Parse pre-assembled reading-order lines ('indent|text') with ~70% fewer input tokens than raw boxes."""
+        user_content = (
+            f"total_pages={total_pages}\n"
+            + (f"hint={hint}\n" if hint else "")
+            + "\n".join(compact_lines)
+        )
+        parsed = self._call_with_optional_fallback(
+            system_prompt=_REFINE_SYSTEM_PROMPT,
+            user_content=user_content,
+        )
+        return self._decode_refined_payload(parsed)
+
+    def refine_toc_lines(
+        self,
+        lines: Sequence[LineBox],
+        *,
+        total_pages: int,
+        hint: str = "",
+    ) -> list[TocNode]:
+        compact_lines = [
+            f"img{b.page} {b.x:.2f} {b.y:.2f} {b.x_right:.2f} {b.text}"
+            for b in lines
+        ]
+        user_content = (
+            f"total_pages={total_pages}\n"
+            + (f"hint={hint}\n" if hint else "")
+            + "\n".join(compact_lines)
+        )
+        parsed = self._call_with_optional_fallback(
+            system_prompt=_REFINE_SYSTEM_PROMPT,
+            user_content=user_content,
+        )
+        return self._decode_refined_payload(parsed)
 
     def polish_toc_nodes(
         self,

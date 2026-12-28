@@ -10,7 +10,7 @@ import pytest
 
 from core.backends.apple_vision import AppleVisionOcrBackend
 from core.backends.base import LlmFallbackBackend, OcrBackend
-from core.backends.glm_llm import GlmLlmBackend
+from core.backends.glm_llm import GlmLlmBackend, TokenBudgetExceededError
 from core.backends.rapid_ocr import RapidOcrBackend
 from core.backends.registry import get_default_ocr_backend
 from core.models import LineBox, TocNode
@@ -203,3 +203,13 @@ def test_qwen_provider_auto_inference_and_dashscope_routing(monkeypatch: pytest.
     assert captured["auth"] == "Bearer sk-qwen-unit-test"
     assert captured["json"]["model"] == "qwen-plus"
     assert res[0].title == "第1章 引言"
+
+
+def test_llm_token_budget_guard_blocks_oversized_payload() -> None:
+    backend = GlmLlmBackend(api_key="sk-test", model="qwen3.8-flash", max_input_tokens=500)
+    huge_nodes = [
+        TocNode(level=2, title=f"1.{i} Very long repeated optical engineering section title", book_page=i)
+        for i in range(1, 80)
+    ]
+    with pytest.raises(TokenBudgetExceededError):
+        backend.polish_toc_nodes(huge_nodes, total_pages=800)

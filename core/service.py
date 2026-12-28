@@ -1,16 +1,18 @@
 """Stateless PdfTocService layer shared by CLI and future Web/FastAPI adapters."""
 from __future__ import annotations
 
+import re
 import time
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 
 import pymupdf
 
 from core.backends.base import LlmFallbackBackend, OcrBackend
+from core.backends.glm_llm import TokenBudgetExceededError
 from core.backends.registry import get_default_ocr_backend, get_llm_backend
 from core.config import get_default_llm_mode
-from core.models import LineBox, OffsetResult, TocNode
+from core.models import LineBox, OffsetResult, TocNode, VerifyReport
 from core.offset_verifier import (
     apply_offset_to_nodes,
     auto_detect_offset,
@@ -28,11 +30,43 @@ from core.pdf_engine import (
     write_bookmarks_and_labels,
 )
 from core.toc_parser import (
+    build_compact_toc_lines,
     format_toc_text,
     normalize_toc_levels,
     parse_toc_boxes,
     parse_toc_text,
 )
+
+_TRAILING_BARE_PAGE_RE = re.compile(r"\s(\d{2,4})$")
+
+
+def _structural_red_flags(
+    nodes: Sequence[TocNode],
+    report: VerifyReport,
+    total_pages: int,
+) -> list[str]:
+    """Detect when local regex/geometry parsing missed a book's publisher layout."""
+    flags: list[str] = []
+    if report.confidence == "low":
+        flags.append("low_confidence")
+    if len(report.monotonicity_issues) >= 2 or report.out_of_range_issues:
+        flags.append("page_order_or_bounds")
+    if report.level_jumps_fixed >= 3:
+        flags.append(f"level_jumps={report.level_jumps_fixed}")
+    if nodes:
+        polluted = 0
+        for n in nodes:
+            m = _TRAILING_BARE_PAGE_RE.search(n.title.strip())
+            if m:
+                val = int(m.group(1))
+                if not (1900 <= val <= 2099):
+                    polluted += 1
+        if polluted >= 3 and polluted / len(nodes) >= 0.10:
+            flags.append(f"trailing_num_pollution={polluted}/{len(nodes)}")
+        max_pdf = max((n.pdf_page for n in nodes if n.pdf_page > 0), default=0)
+        if total_pages >= 80 and max_pdf < int(total_pages * 0.65):
+            flags.append(f"coverage_cliff={max_pdf}/{total_pages}")
+    return flags
 
 
 def _resolve_pdf_path(pdf_path: str | Path) -> Path:
@@ -271,9 +305,9 @@ class PdfTocService:
             total_pages = len(doc)
             is_scanned = not has_native_text_layer(doc, list(range(1, min(25, total_pages) + 1)))
 
-        resolved_llm_mode = (llm_mode or get_default_llm_mode(default="off")).strip().lower()
-        if resolved_llm_mode == "polish-scanned":
-            resolved_llm_mode = "polish" if is_scanned else "off"
+        raw_llm_mode = (llm_mode or get_default_llm_mode(default="off")).strip().lower()
+        llm_enabled = raw_llm_mode not in ("off", "never")
+        want_polish = raw_llm_mode == "polish" or (raw_llm_mode == "polish-scanned" and is_scanned)
 
         ocr = self._get_ocr() if is_scanned else None
         cached_fast_boxes: dict[int, list[LineBox]] = {}
@@ -310,23 +344,40 @@ class PdfTocService:
         llm_model_used: str | None = None
         llm_usage: dict[str, int] = {}
         flat_toc_boxes = [b for pg in sorted(toc_boxes.keys()) for b in toc_boxes[pg]]
+        compact_visual_lines = build_compact_toc_lines(toc_boxes)
 
-        if resolved_llm_mode == "always":
+        def _invoke_refine(llm_obj: LlmFallbackBackend, hint_msg: str = "") -> list[TocNode]:
+            if hasattr(llm_obj, "refine_compact_lines") and compact_visual_lines:
+                return llm_obj.refine_compact_lines(  # type: ignore[attr-defined]
+                    compact_visual_lines,
+                    total_pages=total_pages,
+                    hint=hint_msg,
+                )
+            return llm_obj.refine_toc_lines(
+                flat_toc_boxes,
+                total_pages=total_pages,
+                hint=hint_msg,
+            )
+
+        if raw_llm_mode == "always":
             llm = self._get_llm(provider=llm_provider, model=llm_model, fallback_model=llm_fallback_model)
-            nodes = llm.refine_toc_lines(flat_toc_boxes, total_pages=total_pages)
+            nodes = _invoke_refine(llm)
             llm_used = True
             llm_model_used = getattr(llm, "last_model_used", llm.name)
             llm_usage = dict(getattr(llm, "last_usage", {}) or {})
         else:
             nodes = parse_toc_boxes(toc_boxes)
 
-        if not nodes and resolved_llm_mode in ("auto", "polish"):
+        if not nodes and llm_enabled:
             llm = self._get_llm(provider=llm_provider, model=llm_model, fallback_model=llm_fallback_model)
             if llm.is_available():
-                nodes = llm.refine_toc_lines(flat_toc_boxes, total_pages=total_pages)
-                llm_used = True
-                llm_model_used = getattr(llm, "last_model_used", llm.name)
-                llm_usage = dict(getattr(llm, "last_usage", {}) or {})
+                try:
+                    nodes = _invoke_refine(llm)
+                    llm_used = True
+                    llm_model_used = getattr(llm, "last_model_used", llm.name)
+                    llm_usage = dict(getattr(llm, "last_usage", {}) or {})
+                except TokenBudgetExceededError:
+                    pass
 
         if not nodes:
             raise RuntimeError(f"No TOC entries could be parsed from pages {toc_start}-{toc_end}")
@@ -358,19 +409,19 @@ class PdfTocService:
         apply_offset_to_nodes(nodes, offset_res.offset, total_pages)
         report = verify_toc(nodes, offset_result=offset_res, total_pages=total_pages)
 
-        # Opt-in LLM fallback when local parser has low confidence or heavy anomalies
-        if (
-            resolved_llm_mode in ("auto", "polish")
-            and not llm_used
-            and (report.confidence == "low" or len(report.monotonicity_issues) >= 3)
-        ):
+        # Structural quality gate: escalate messy/unseen publisher layouts to token-capped LLM refine
+        red_flags = _structural_red_flags(nodes, report, total_pages)
+        if llm_enabled and not llm_used and red_flags:
             llm = self._get_llm(provider=llm_provider, model=llm_model, fallback_model=llm_fallback_model)
             if llm.is_available():
-                refined = llm.refine_toc_lines(
-                    flat_toc_boxes,
-                    total_pages=total_pages,
-                    hint=f"Detected offset={offset_res.offset}; local parser warnings={report.warnings}",
-                )
+                try:
+                    refined = _invoke_refine(
+                        llm,
+                        hint_msg=f"offset={offset_res.offset}; flags={','.join(red_flags)}",
+                    )
+                except TokenBudgetExceededError as exc:
+                    report.warnings.append(str(exc))
+                    refined = []
                 if refined:
                     resolve_roman_pages(
                         p,
@@ -384,22 +435,31 @@ class PdfTocService:
                     )
                     apply_offset_to_nodes(refined, offset_res.offset, total_pages)
                     refined_report = verify_toc(refined, offset_result=offset_res, total_pages=total_pages)
-                    if refined_report.ok or len(refined_report.monotonicity_issues) < len(report.monotonicity_issues):
+                    refined_flags = _structural_red_flags(refined, refined_report, total_pages)
+                    if (
+                        len(refined_flags) < len(red_flags)
+                        or (refined_report.ok and not report.ok)
+                        or len(refined_report.monotonicity_issues) < len(report.monotonicity_issues)
+                    ):
                         nodes = refined
                         report = refined_report
                         llm_used = True
                         llm_model_used = getattr(llm, "last_model_used", llm.name)
                         llm_usage = dict(getattr(llm, "last_usage", {}) or {})
 
-        # Opt-in polish mode: fix OCR typos & minor hierarchy errors while strictly protecting valid pages
-        if resolved_llm_mode == "polish" and not llm_used:
+        # Sparse-diff polish mode: fix OCR typos on clean parsed structures with token budget protection
+        if want_polish and not llm_used:
             llm = self._get_llm(provider=llm_provider, model=llm_model, fallback_model=llm_fallback_model)
             if llm.is_available():
-                polished = llm.polish_toc_nodes(
-                    nodes,
-                    total_pages=total_pages,
-                    hint=f"Book offset={offset_res.offset}, scanned={is_scanned}",
-                )
+                try:
+                    polished = llm.polish_toc_nodes(
+                        nodes,
+                        total_pages=total_pages,
+                        hint=f"offset={offset_res.offset},scanned={is_scanned}",
+                    )
+                except TokenBudgetExceededError as exc:
+                    report.warnings.append(str(exc))
+                    polished = []
                 if polished and len(polished) >= max(1, int(len(nodes) * 0.85)):
                     resolve_roman_pages(
                         p,

@@ -336,8 +336,10 @@ def _extract_trailing_page(
     col_width = max(0.15, vline.col_x_max - vline.col_x_min)
     rel_right = (vline.x_right - vline.col_x_min) / col_width
     has_leader = bool(_DOT_LEADER_RE.search(raw))
-    detached_right = vline.last_gap >= 0.035 * col_width and rel_right >= 0.72
+    detached_gap = vline.last_gap >= 0.035 * col_width
     near_right_margin = rel_right >= 0.74
+    has_multi_space_num = bool(re.search(r"\s{2,}\d{1,4}\s*$", raw))
+    has_multi_space_rom = bool(re.search(r"\s{2,}[ivxlcdm]{1,6}\s*$", raw, re.IGNORECASE))
 
     # Collapse dot leaders before matching trailing page token
     normalized = _DOT_LEADER_RE.sub("  ", raw).strip()
@@ -348,28 +350,55 @@ def _extract_trailing_page(
         title = _clean_title(m_abs.group(1))
         return title, int(m_abs.group(2)), True, False, ""
 
-    # 2. Trailing Arabic page number
+    # 2. Trailing Arabic page number (flush-right, dot-leader, detached box gap, or ragged-right >=2 spaces)
     m_num = re.match(r"^(.*?)(?:[\s.．·•・…⋯_＿—–\-]+|(?<=[\u4e00-\u9fff]))(\d{1,4})\s*$", normalized)
     if m_num:
         cand_title = _clean_title(m_num.group(1))
         page_num = int(m_num.group(2))
-        if page_num >= 1 and (has_leader or detached_right or near_right_margin):
+        if page_num >= 1 and (has_leader or detached_gap or near_right_margin or has_multi_space_num):
             # Guard against standalone years like "2020" when there is no leader/gap
-            if not (1900 <= page_num <= 2099 and not has_leader and not detached_right):
+            if not (1900 <= page_num <= 2099 and not has_leader and not detached_gap and not has_multi_space_num):
                 return cand_title, page_num, False, False, ""
 
-    # 3. Trailing Roman numeral page (e.g. "Preface .... iv")
+    # 3. Trailing Roman numeral page (e.g. "Preface .... iv" or "Acknowledgments   xvii")
     m_rom = re.match(r"^(.*?)\s+([ivxlcdm]{1,6})\s*$", normalized, re.IGNORECASE)
-    if m_rom and (has_leader or detached_right or rel_right >= 0.78):
+    if m_rom and (has_leader or detached_gap or rel_right >= 0.78 or has_multi_space_rom):
         cand_title = _clean_title(m_rom.group(1))
         rom_tok = m_rom.group(2)
         rom_val = parse_roman(rom_tok)
         if rom_val is not None and cand_title and not _TOC_HEADER_RE.match(cand_title):
-            # Avoid matching uppercase "Part II" unless separated by dot leader or large gap
-            if rom_tok.islower() or has_leader or detached_right:
+            # Avoid matching uppercase "Part II" unless separated by dot leader, wide gap, or >=2 spaces
+            if rom_tok.islower() or has_leader or detached_gap or has_multi_space_rom:
                 return cand_title, rom_val, False, True, rom_tok.lower()
 
     return _clean_title(raw), None, False, False, ""
+
+
+def build_compact_toc_lines(pages_boxes: dict[int, list[LineBox]]) -> list[str]:
+    """Assemble reading-order visual lines with quantized indentation for token-frugal LLM fallback."""
+    out: list[str] = []
+    for page_num in sorted(pages_boxes.keys()):
+        filtered = _filter_page_noise(pages_boxes[page_num])
+        columns = _split_columns(filtered)
+        for col_idx, (col_boxes, col_x_min, col_x_max) in enumerate(columns):
+            vlines = _assemble_visual_lines(
+                col_boxes,
+                col_x_min=col_x_min,
+                col_x_max=col_x_max,
+                col_idx=col_idx,
+            )
+            col_width = max(0.15, col_x_max - col_x_min)
+            for vl in vlines:
+                cleaned = _DOT_LEADER_RE.sub("  ", vl.text).strip()
+                cleaned = re.sub(r"\s{3,}", "  ", cleaned)
+                if not cleaned:
+                    continue
+                if vl.y_top < 0.13 and _TOC_HEADER_RE.match(cleaned):
+                    continue
+                rel_x = max(0.0, (vl.x_left - col_x_min) / col_width)
+                indent_bucket = min(4, int(rel_x / 0.055))
+                out.append(f"{indent_bucket}|{cleaned}")
+    return out
 
 
 def _join_wrapped_text(chunks: Sequence[str]) -> str:
