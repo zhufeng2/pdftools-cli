@@ -14,7 +14,7 @@ Extract, verify, and write multi-level PDF bookmarks & logical `/PageLabels` **i
 - **Multi-Anchor Consensus Offset Voting & Verification Gate**: Samples 6–8 spread chapter anchors across the book to vote on the exact physical-vs-printed page offset, resolves Roman front-matter pages, writes PDF `/PageLabels`, and checks monotonicity & hit rate before modifying the file. Defaults to expanding Level-1 chapters (`collapse=2`) so hierarchy and expand/collapse arrows are immediately visible in Zotero / Preview.
 - **Zero-Dependency Zotero Native Integration**: Queries `~/Zotero/zotero.sqlite` read-only via Python stdlib `sqlite3` (`?immutable=1` — zero extra packages, zero database locks even while Zotero Desktop is running). Pass `zotero:<key|keyword>` directly to any command (`auto`, `outline`, `read`, `split`, `inspect`, `audit`).
 - **Token-Frugal AI Agent CLI**: Every subcommand supports `--json` compact output. `pdftoc read --section "2.1.6"` extracts only the requested section's pages on demand (via native text or local Vision OCR) so LLMs never read a 500-page book just to check one subsection.
-- **Opt-In LLM Polisher with Sparse Diff Compression & Anti-Tamper Lock**: Disabled by default (`--llm off`) for instant offline runs. When enabled (`--llm polish`), sends a compact pipe-delimited TOC and accepts only sparse diff patches (`-80%` output tokens, `~1.9 s` / `~590 tokens` on `qwen3.8-flash`), with a hard page-number lock preventing valid pages from ever being altered.
+- **Sparse-Diff LLM Compression & Ultra-Low Cost (~¥0.0016/book)**: Disabled by default (`--llm off`) for instant offline runs. When enabled (`--llm polish` / `polish-scanned`), replaces verbose JSON echoing with a **pipe-delimited input + sparse diff patch protocol** (`-40%` input tokens, **`-80%` output tokens**, **`3.8x` faster**, and zero truncation risk on 300-entry books) plus a hard **page-number anti-tamper lock**. With `qwen3.8-flash` (`enable_thinking=false`), polishing a full scanned textbook costs **~¥0.0016–0.0019 (~520–610 books per ¥1)** in ~1.9 s.
 
 ---
 
@@ -116,16 +116,40 @@ If you want scanned PDFs to automatically trigger fast OCR typo polishing withou
 
 Override anytime on the CLI with `--llm off`.
 
-### Sparse Diff Compression & Model Benchmark
+### Sparse-Diff Compression Algorithm, Token Usage & Real-World Cost
 
-`polish` uses a **compact pipe-delimited input (`id|level|page|title`) + sparse diff patch output (`{"p":[[id,level,page,"fixed_title"],...]}`)** — returning *only* entries that actually need fixing — paired with a hard **page-number anti-tamper lock**. This eliminates output truncation on 300-entry books and cuts output tokens by **~80%**:
+Naive LLM TOC correction sends verbose JSON objects and forces the model to echo every entry back — wasting tokens, taking 7–15+ seconds, and risking output truncation on 300-entry textbooks. `pdftoc` solves this with a 3-layer **Sparse-Diff Compression Protocol** (`core/backends/glm_llm.py`):
 
-| Protocol (4 adversarial cases, `qwen3.8-flash`, thinking off) | Input Tokens | Output Tokens | Total Tokens | Case 1 `polish` Latency | 5x Concurrent Burst |
+1. **Pipe-Delimited Input (`-40%` input tokens)**: Strips repeated JSON keys and sends 1 compact line per entry (`id|level|page|title`, using `r` prefix for Roman pages):
+   ```text
+   0|1|1|第1章 光学镜头优化设计概述
+   1|2|1|1.1 5言
+   ...
+   ```
+2. **Sparse Diff Patch Output (`-80%` output tokens, `3.8x` speedup)**: The model returns **only entries that actually need fixing** in minified single-line JSON (`{"p":[[1,2,1,"1.1 引言"],...]}`), omitting clean entries completely (`{"p":[]}` if clean). Because untouched entries are preserved locally by `id`, even a 300-entry textbook can never suffer output truncation.
+3. **Thinking-Off + Page-Number Anti-Tamper Lock**: Explicitly passes `enable_thinking=false` on `qwen3*` models to prevent hidden reasoning token burn, and locks every valid `book_page` locally (the LLM can only repair a page number when local checks already flagged it as out-of-range or non-monotonic).
+
+#### Protocol Compression Impact (`qwen3.8-flash`, 4 adversarial test cases)
+
+| Protocol | Input Tokens | Output Tokens | Total Tokens | Case 1 `polish` Latency | 5x Concurrent Burst |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Verbose JSON (echo all entries) | 2,842 | 2,368 | 5,210 | 7.24 s | 9.13 s |
-| **Compressed Sparse Diff Patch (current)** | **1,693 (-40%)** | **468 (-80%)** | **2,161 (-59%)** | **1.93 s (3.8x faster)** | **2.72 s (3.4x faster)** |
+| **Sparse Diff Patch (current)** | **1,693 (-40.4%)** | **468 (-80.2%)** | **2,161 (-58.5%)** | **1.93 s (3.8x faster)** | **2.72 s (3.4x faster)** |
 
-Model comparison across the same 4 fault-injection cases (real Chinese optical textbook OCR typos + Greek/optical symbols, deliberate page spikes `430` & dropped digit `14`, dirty 2-column 3-line wrap + `2020-2025` year trap, Roman `iv` + missing thin `'1'`) plus a 5-way concurrent burst:
+#### Real-World Cost Breakdown (`qwen3.8-flash`, DashScope pricing: ¥0.8 / 1M input, ¥2.7 / 1M output, `enable_thinking=false`)
+
+| Workload | Input Tokens | Output Tokens | Exact Cost | Volume per ¥1 RMB |
+| --- | ---: | ---: | ---: | ---: |
+| **Native digital PDF** (`off` / `polish-scanned`) | 0 | 0 | **¥0.00** | Unlimited |
+| **Benchmark Case 1** (14-entry scanned TOC, 8 typos) | 424 | 169 | **¥0.00080** | ~1,257 calls |
+| **Typical scanned textbook** (~50 entries, e.g. Chinese optics book) | ~1,200 | ~250–350 | **¥0.0016–0.0019** | **~520–610 books** |
+| **Large scanned textbook** (~300 entries, e.g. Goodman 561p) | ~5,500 | ~400 | **¥0.0055** | **~180 books** |
+
+*Compared to full-echo JSON (~¥0.022+/book on 300-entry textbooks), sparse-diff compression reduces real API spend by **70%–75%** — polishing 100 scanned Zotero textbooks costs roughly **¥0.20** total.*
+
+#### Model Comparison Benchmark (Active & Eliminated Models)
+
+Tested on the same 4 fault-injection cases (real Chinese optical textbook OCR typos + Greek/optical symbols, deliberate page spikes `430` & dropped digit `14`, dirty 2-column 3-line wrap + `2020-2025` year trap, Roman `iv` + missing thin `'1'`) plus a 5-way concurrent burst:
 
 | Model | Status | Accuracy (27 checks) | Case 1 `polish` (Speed / Tokens) | 5x Burst Wall Time | Cost / Book (`polish-scanned`) | Notes |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -134,8 +158,6 @@ Model comparison across the same 4 fault-injection cases (real Chinese optical t
 | **`glm-4-flash`** | **Free Default Fallback** | 18 / 27 | 30.4 s (pre-diff) | 30.2 s (5/5, 0 retry) | Free | Reliable free concurrency & JSON stability; slower and weaker on domain symbols / page spikes. |
 | `qwen3.5-flash` | *Eliminated* | 22 / 27 | 6.9–9.0 s (pre-diff) | 9.3–10.7 s (5/5) | — | Slower than 3.7/3.8 and dropped chapter number prefixes in Case 4; strictly dominated. |
 | `glm-4.7-flash` | *Eliminated* | 16 / 27 | Frequent `429 / 1305` | 18.3 s (2/3 raw) / 55.1 s (serial) | — | Free tier enforces 1-concurrency with frequent `1305` overload; `thinking=disabled` failed raw page-tag parsing. |
-
-*Cost estimate for `qwen3.8-flash` based on DashScope pricing (input ¥0.8 / 1M tokens, output ¥2.7 / 1M tokens, `enable_thinking=false`): ~¥0.0016–0.0019 per ~50-entry scanned textbook (~520–610 books per ¥1), or ~¥0.0055 per ~300-entry textbook (~180 books per ¥1).*
 
 ---
 
