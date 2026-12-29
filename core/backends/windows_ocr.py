@@ -229,12 +229,19 @@ def _has_module(dotted_name: str) -> bool:
     return True
 
 
+_WINRT_REQUIRED_SUBMODULES = (
+    "windows.globalization",
+    "windows.graphics.imaging",
+    "windows.media.ocr",
+    "windows.storage.streams",
+)
+
+
 def _detect_winrt_python_flavor() -> str | None:
-    """Return 'winrt' or 'winsdk' if in-process Windows.Media.Ocr Python bindings are installed."""
-    if _has_module("winrt.windows.media.ocr"):
-        return "winrt"
-    if _has_module("winsdk.windows.media.ocr"):
-        return "winsdk"
+    """Return 'winrt' or 'winsdk' only when all required Windows.Media.Ocr namespaces are installed."""
+    for flavor in ("winrt", "winsdk"):
+        if all(_has_module(f"{flavor}.{sub}") for sub in _WINRT_REQUIRED_SUBMODULES):
+            return flavor
     return None
 
 
@@ -369,13 +376,18 @@ class WindowsWinRtOcrBackend:
 
         try:
             asyncio.get_running_loop()
-            # Run in a dedicated worker thread if called inside an existing event loop (e.g. FastAPI)
-            import concurrent.futures
-
-            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-                return pool.submit(asyncio.run, _run_batch()).result()
+            has_running_loop = True
         except RuntimeError:
+            has_running_loop = False
+
+        if not has_running_loop:
             return asyncio.run(_run_batch())
+
+        # Run in a dedicated worker thread if called inside an existing event loop (e.g. FastAPI)
+        import concurrent.futures
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            return pool.submit(asyncio.run, _run_batch()).result()
 
     def _ocr_powershell_batch(
         self,
@@ -413,7 +425,11 @@ class WindowsWinRtOcrBackend:
                     pix = page.get_pixmap(matrix=mat, clip=clip, alpha=False)
                     img_path = tmp_root / f"page_{p}.png"
                     pix.save(str(img_path))
-                    actual_y = y_cap if clip is not None else 1.0
+                    if clip is not None:
+                        full_height = max(1, (rect * mat).irect.height)
+                        actual_y = min(1.0, pix.height / float(full_height))
+                    else:
+                        actual_y = 1.0
                     page_meta[p] = (pix.width, pix.height, actual_y)
                     manifest_pages.append({"page": p, "path": str(img_path)})
 
@@ -499,9 +515,14 @@ class WindowsWinRtOcrBackend:
                         if y_cap < 0.999
                         else None
                     )
-                    pix = page.get_pixmap(matrix=mat, clip=clip, alpha=True)
-                    actual_y = y_cap if clip is not None else 1.0
-                    rendered.append((p, bytes(pix.samples), pix.width, pix.height, actual_y))
+                    rgb_pix = page.get_pixmap(matrix=mat, clip=clip, alpha=False)
+                    rgba_pix = pymupdf.Pixmap(rgb_pix, 1)
+                    if clip is not None:
+                        full_height = max(1, (rect * mat).irect.height)
+                        actual_y = min(1.0, rgba_pix.height / float(full_height))
+                    else:
+                        actual_y = 1.0
+                    rendered.append((p, bytes(rgba_pix.samples), rgba_pix.width, rgba_pix.height, actual_y))
             if not rendered:
                 return {}
             return self._ocr_in_process(flavor, rendered, languages=languages)

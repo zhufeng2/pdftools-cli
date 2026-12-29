@@ -331,3 +331,59 @@ def test_registry_windows_routing_selects_winrt(monkeypatch: pytest.MonkeyPatch)
     assert caps["platform"] == "win32"
     assert caps["active_backend"] == "windows_winrt"
     assert caps["active_mode"] == "powershell5_batch"
+
+
+def test_windows_winrt_fixes_rgba_white_bg_crop_ratio_loop_error_and_partial_binding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+    from unittest.mock import patch
+
+    import core.backends.windows_ocr as win_mod
+
+    # BUG-4: Incomplete winrt namespace install must return None so PowerShell fallback stays usable
+    with patch.object(
+        win_mod,
+        "_has_module",
+        side_effect=lambda name: name.startswith("winrt.") and not name.endswith("storage.streams"),
+    ):
+        assert win_mod._detect_winrt_python_flavor() is None
+
+    # BUG-1 & BUG-2: In-process renderer uses opaque white-composited RGBA and exact integer-rounded crop ratio
+    pdf_path = tmp_path / "black_on_unpainted.pdf"
+    doc = pymupdf.open()
+    page = doc.new_page(width=500, height=720)
+    page.insert_text((40, 60), "TEST", fontsize=24)
+    doc.save(str(pdf_path))
+    doc.close()
+
+    captured: list[tuple[int, bytes, int, int, float]] = []
+    backend = WindowsWinRtOcrBackend()
+    monkeypatch.setattr(win_mod, "_detect_winrt_python_flavor", lambda: "winrt")
+    monkeypatch.setattr(
+        backend,
+        "_ocr_in_process",
+        lambda flavor, rendered, languages=None: (captured.extend(rendered) or {1: []}),
+    )
+    backend.ocr_pages(pdf_path, [1], fast=False, y_max=0.25025)
+    assert len(captured) == 1
+    _, rgba_bytes, w, h, actual_y = captured[0]
+    assert len(rgba_bytes) == w * h * 4
+    # Corner background must be opaque white (255,255,255,255) and text must have black RGB contrast
+    assert tuple(rgba_bytes[:4]) == (255, 255, 255, 255)
+    assert min(rgba_bytes[0::4]) == 0
+    assert min(rgba_bytes[3::4]) == 255
+    assert actual_y == pytest.approx(h / 2200.0)
+    assert h == 551
+
+    # BUG-3: Worker RuntimeError inside a running event loop must propagate directly, not trigger asyncio.run()
+    err_backend = WindowsWinRtOcrBackend()
+    monkeypatch.setattr(err_backend, "_load_winrt_modules", lambda _: (None, None, (None, None, None), None))
+    monkeypatch.setattr(err_backend, "_create_winrt_engine", lambda *_: None)
+
+    async def _check_propagation() -> None:
+        with patch("concurrent.futures.Future.result", side_effect=RuntimeError("worker failure")):
+            with pytest.raises(RuntimeError, match="worker failure"):
+                err_backend._ocr_in_process("winrt", [])
+
+    asyncio.run(_check_propagation())
