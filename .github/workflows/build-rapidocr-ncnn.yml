@@ -80,15 +80,42 @@ jobs:
       - name: Configure and build RapidOcrNcnn-json (GPU + static CRT)
         shell: pwsh
         run: |
-          $ErrorActionPreference = "Stop"
+          $ErrorActionPreference = "Continue"
+          function Emit-BuildErrors([string]$logPath, [string]$stage) {
+            if (-not (Test-Path $logPath)) { return }
+            $all = Get-Content -Path $logPath
+            $errs = @($all | Where-Object { $_ -match 'error[:\s]|CMake Error|LNK\d+|fatal error|cannot open|NOTFOUND' })
+            $pick = if ($errs.Count -gt 0) { $errs | Select-Object -First 8 } else { $all | Select-Object -Last 8 }
+            Write-Host "::error::$stage failed (exit $LASTEXITCODE)"
+            foreach ($line in $pick) {
+              $clean = ($line -replace '[\r\n]+', ' ').Trim()
+              if ($clean.Length -gt 0) {
+                if ($clean.Length -gt 400) { $clean = $clean.Substring(0, 400) }
+                Write-Host "::error::$clean"
+              }
+            }
+          }
+
           cmake -S RapidOcrNcnn -B build -G "Visual Studio 17 2022" -A x64 `
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 `
             -DCMAKE_BUILD_TYPE=Release `
             -DOCR_OUTPUT=BIN `
             -DOCR_VULKAN=GPU `
-            -DOCR_BUILD_CRT=True
-          cmake --build build --config Release --target RapidOcrNcnn --parallel
+            -DOCR_BUILD_CRT=True 2>&1 | Tee-Object -FilePath "cmake_configure.log"
+          if ($LASTEXITCODE -ne 0) {
+            Emit-BuildErrors "cmake_configure.log" "CMake configure"
+            exit $LASTEXITCODE
+          }
+
+          cmake --build build --config Release --target RapidOcrNcnn --parallel 2>&1 | Tee-Object -FilePath "cmake_build.log"
+          if ($LASTEXITCODE -ne 0) {
+            Emit-BuildErrors "cmake_build.log" "CMake build"
+            exit $LASTEXITCODE
+          }
+
           if (-not (Test-Path "build\Release\RapidOcrNcnn.exe")) {
-            throw "Build failed: build\Release\RapidOcrNcnn.exe not found"
+            Write-Host "::error::Build finished without producing build\Release\RapidOcrNcnn.exe"
+            exit 1
           }
 
       - name: Bundle PP-OCRv3 NCNN models and patch rec output blob
@@ -115,109 +142,123 @@ jobs:
             Invoke-WebRequest -Uri $url -OutFile (Join-Path $modelsDir $f) -UseBasicParsing
           }
 
-          python -c @"
+          @'
           from pathlib import Path
-          rec_param = Path(r'dist\RapidOcrNcnn-json\models\ch_PP-OCRv3_rec.param')
-          lines = rec_param.read_text(encoding='utf-8').splitlines()
+
+          rec_param = Path(r"dist\RapidOcrNcnn-json\models\ch_PP-OCRv3_rec.param")
+          lines = rec_param.read_text(encoding="utf-8").splitlines()
           patched = False
           for i in range(len(lines) - 1, -1, -1):
               if not lines[i].strip():
                   continue
               tokens = lines[i].split()
-              if tokens[0] != 'Softmax':
-                  raise RuntimeError(f'Expected final layer Softmax, got: {lines[i]}')
+              if tokens[0] != "Softmax":
+                  raise RuntimeError(f"Expected final layer Softmax, got: {lines[i]}")
               in_cnt = int(tokens[2])
               out_idx = 4 + in_cnt
-              print('Before patch:', lines[i])
-              if tokens[out_idx] == 'out':
-                  tokens[out_idx] = 'output'
-                  lines[i] = ' '.join(tokens)
+              print("Before patch:", lines[i])
+              if tokens[out_idx] == "out":
+                  tokens[out_idx] = "output"
+                  lines[i] = " ".join(tokens)
                   patched = True
-              print('After patch: ', lines[i])
-              assert tokens[out_idx] == 'output'
+              print("After patch: ", lines[i])
+              assert tokens[out_idx] == "output"
               break
           if not patched:
-              print('Note: output blob was already named output')
-          rec_param.write_text('\n'.join(lines) + '\n', encoding='utf-8', newline='\n')
+              print("Note: output blob was already named output")
+          rec_param.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
 
-          keys_path = Path(r'dist\RapidOcrNcnn-json\models\paddleocr_keys.txt')
-          raw_keys = keys_path.read_text(encoding='utf-8').replace('\r\n', '\n').replace('\r', '\n')
-          keys_path.write_text(raw_keys, encoding='utf-8', newline='\n')
-          print('Keys count:', len(raw_keys.splitlines()))
-          "@
+          keys_path = Path(r"dist\RapidOcrNcnn-json\models\paddleocr_keys.txt")
+          raw_keys = keys_path.read_text(encoding="utf-8").replace("\r\n", "\n").replace("\r", "\n")
+          keys_path.write_text(raw_keys, encoding="utf-8", newline="\n")
+          print("Keys count:", len(raw_keys.splitlines()))
+          '@ | Set-Content -Path "patch_models.py" -Encoding utf8
+          python patch_models.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Smoke test persistent JSON pipe
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          python -c @"
-          import base64, json, subprocess
+          @'
+          import base64
+          import json
+          import subprocess
           from pathlib import Path
 
-          exe = Path(r'dist\RapidOcrNcnn-json\RapidOcrNcnn-json.exe').resolve()
-          models = Path(r'dist\RapidOcrNcnn-json\models').resolve()
-          sample = Path(r'RapidOcrNcnn\images\1.jpg').resolve()
-          assert sample.is_file(), f'Missing sample image: {sample}'
+          exe = Path(r"dist\RapidOcrNcnn-json\RapidOcrNcnn-json.exe").resolve()
+          models = Path(r"dist\RapidOcrNcnn-json\models").resolve()
+          sample = Path(r"RapidOcrNcnn\images\1.jpg").resolve()
+          assert sample.is_file(), f"Missing sample image: {sample}"
 
-          ver = subprocess.run([str(exe), '--version'], capture_output=True, text=True, check=True)
-          print('VERSION:', ver.stdout.strip())
+          ver = subprocess.run([str(exe), "--version"], capture_output=True, text=True, check=True)
+          print("VERSION:", ver.stdout.strip())
 
           cmd = [
               str(exe),
-              f'--models={models}',
-              '--det=ch_PP-OCRv3_det',
-              '--cls=cls-sim-op',
-              '--rec=ch_PP-OCRv3_rec',
-              '--keys=paddleocr_keys.txt',
-              '--GPU=0',
-              '--doAngle=0',
-              '--mostAngle=0',
-              '--ensureAscii=0',
+              f"--models={models}",
+              "--det=ch_PP-OCRv3_det",
+              "--cls=cls-sim-op",
+              "--rec=ch_PP-OCRv3_rec",
+              "--keys=paddleocr_keys.txt",
+              "--GPU=0",
+              "--doAngle=0",
+              "--mostAngle=0",
+              "--ensureAscii=0",
           ]
-          proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding='utf-8')
+          proc = subprocess.Popen(
+              cmd,
+              stdin=subprocess.PIPE,
+              stdout=subprocess.PIPE,
+              stderr=subprocess.PIPE,
+              text=True,
+              encoding="utf-8",
+          )
           assert proc.stdin and proc.stdout
           init_lines = []
           while True:
               line = proc.stdout.readline()
               if not line:
-                  err = proc.stderr.read() if proc.stderr else ''
-                  raise RuntimeError(f'Process exited before ready. init={init_lines} stderr={err}')
-              print('INIT:', line.strip())
+                  err = proc.stderr.read() if proc.stderr else ""
+                  raise RuntimeError(f"Process exited before ready. init={init_lines} stderr={err}")
+              print("INIT:", line.strip())
               init_lines.append(line.strip())
-              if 'OCR init completed.' in line:
+              if "OCR init completed." in line:
                   break
 
           def ask(payload):
-              proc.stdin.write(json.dumps(payload, separators=(',', ':')) + '\n')
+              proc.stdin.write(json.dumps(payload, separators=(",", ":")) + "\n")
               proc.stdin.flush()
               raw = proc.stdout.readline()
-              assert raw, 'Empty response from pipe'
+              assert raw, "Empty response from pipe"
               return json.loads(raw)
 
-          res_path = ask({'image_path': str(sample)})
-          b64 = base64.b64encode(sample.read_bytes()).decode('ascii')
-          res_b64 = ask({'image_base64': b64})
+          res_path = ask({"image_path": str(sample)})
+          b64 = base64.b64encode(sample.read_bytes()).decode("ascii")
+          res_b64 = ask({"image_base64": b64})
           proc.stdin.close()
           rc = proc.wait(timeout=10)
-          stderr_out = proc.stderr.read() if proc.stderr else ''
+          stderr_out = proc.stderr.read() if proc.stderr else ""
           if stderr_out.strip():
-              print('STDERR:', stderr_out.strip())
-          assert rc == 0, f'Expected clean exit 0, got {rc}'
+              print("STDERR:", stderr_out.strip())
+          assert rc == 0, f"Expected clean exit 0, got {rc}"
 
-          for label, res in (('path', res_path), ('base64', res_b64)):
-              assert res.get('code') == 100, f'{label} bad response: {res}'
-              data = res.get('data')
-              assert isinstance(data, list) and len(data) > 0, f'{label} empty data'
+          for label, res in (("path", res_path), ("base64", res_b64)):
+              assert res.get("code") == 100, f"{label} bad response: {res}"
+              data = res.get("data")
+              assert isinstance(data, list) and len(data) > 0, f"{label} empty data"
               for item in data:
-                  assert isinstance(item['box'], list) and len(item['box']) == 4
-                  assert isinstance(item['score'], (int, float))
-                  assert isinstance(item['text'], str) and item['text'].strip()
+                  assert isinstance(item["box"], list) and len(item["box"]) == 4
+                  assert isinstance(item["score"], (int, float))
+                  assert isinstance(item["text"], str) and item["text"].strip()
 
-          texts_path = [x['text'] for x in res_path['data']]
-          texts_b64 = [x['text'] for x in res_b64['data']]
-          assert texts_path == texts_b64, f'Mismatch between path and base64: {texts_path} vs {texts_b64}'
-          print(f'Smoke test PASSED: {len(texts_path)} blocks matched! Sample: {texts_path[:3]}')
-          "@
+          texts_path = [x["text"] for x in res_path["data"]]
+          texts_b64 = [x["text"] for x in res_b64["data"]]
+          assert texts_path == texts_b64, f"Mismatch between path and base64: {texts_path} vs {texts_b64}"
+          print(f"Smoke test PASSED: {len(texts_path)} blocks matched! Sample: {texts_path[:3]}")
+          '@ | Set-Content -Path "smoke_test.py" -Encoding utf8
+          python smoke_test.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Package zip and SHA256 checksum
         shell: pwsh

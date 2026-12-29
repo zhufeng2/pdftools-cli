@@ -11,6 +11,7 @@
 #include <iostream>
 #include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <opencv2/imgcodecs.hpp>
@@ -23,6 +24,9 @@
 #endif
 
 #ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <windows.h>
 #endif
 
@@ -468,9 +472,9 @@ int main(int argc, char **argv) {
                    matchFlag(arg, "image", "-i", i, argc, argv, val)) {
             singleImagePath = val;
         } else if (matchFlag(arg, "numThread", "-t", i, argc, argv, val)) {
-            numThread = std::max(1, static_cast<int>(strtol(val.c_str(), nullptr, 10)));
+            numThread = (std::max)(1, static_cast<int>(strtol(val.c_str(), nullptr, 10)));
         } else if (matchFlag(arg, "padding", "-p", i, argc, argv, val)) {
-            padding = std::max(0, static_cast<int>(strtol(val.c_str(), nullptr, 10)));
+            padding = (std::max)(0, static_cast<int>(strtol(val.c_str(), nullptr, 10)));
         } else if (matchFlag(arg, "maxSideLen", "-s", i, argc, argv, val)) {
             maxSideLen = static_cast<int>(strtol(val.c_str(), nullptr, 10));
         } else if (matchFlag(arg, "boxScoreThresh", "-b", i, argc, argv, val)) {
