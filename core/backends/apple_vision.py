@@ -21,7 +21,21 @@ APPLE_VISION_OBJC_SRC = r"""
 #include <stdio.h>
 #include <stdlib.h>
 
-static CGImageRef renderPageToCGImage(CGPDFDocumentRef doc, size_t pageNum, double dpi, double minDim, double maxDim, double yMax, double *outActualYMax) {
+static CGImageRef renderPageRoiToCGImage(
+    CGPDFDocumentRef doc,
+    size_t pageNum,
+    double dpi,
+    double minDim,
+    double maxDim,
+    double rx0,
+    double ry0,
+    double rx1,
+    double ry1,
+    double *outAx0,
+    double *outAy0,
+    double *outAw,
+    double *outAh
+) {
     CGPDFPageRef page = CGPDFDocumentGetPage(doc, pageNum);
     if (!page) {
         return NULL;
@@ -48,16 +62,37 @@ static CGImageRef renderPageToCGImage(CGPDFDocumentRef doc, size_t pageNum, doub
         scale *= (maxDim / largest);
     }
 
-    size_t width = (size_t)fmax(1.0, round(pageW * scale));
-    size_t height = (size_t)fmax(1.0, round(pageH * scale));
+    size_t fullW = (size_t)fmax(1.0, round(pageW * scale));
+    size_t fullH = (size_t)fmax(1.0, round(pageH * scale));
+
+    double cx0 = fmax(0.0, fmin(1.0, rx0));
+    double cy0 = fmax(0.0, fmin(1.0, ry0));
+    double cx1 = fmax(cx0, fmin(1.0, rx1));
+    double cy1 = fmax(cy0, fmin(1.0, ry1));
+
+    size_t px0 = (size_t)floor(cx0 * (double)fullW);
+    size_t py0 = (size_t)floor(cy0 * (double)fullH);
+    size_t px1 = (size_t)ceil(cx1 * (double)fullW);
+    size_t py1 = (size_t)ceil(cy1 * (double)fullH);
+    if (px1 > fullW) px1 = fullW;
+    if (py1 > fullH) py1 = fullH;
+    if (px1 <= px0) px1 = (px0 < fullW) ? (px0 + 1) : fullW;
+    if (py1 <= py0) py1 = (py0 < fullH) ? (py0 + 1) : fullH;
+    if (px0 >= px1) px0 = px1 - 1;
+    if (py0 >= py1) py0 = py1 - 1;
+
+    size_t roiW = px1 - px0;
+    size_t roiH = py1 - py0;
+    double blX0 = (double)px0;
+    double blY0 = (double)(fullH - py1);
 
     CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
     CGContextRef ctx = CGBitmapContextCreate(
         NULL,
-        width,
-        height,
+        roiW,
+        roiH,
         8,
-        width * 4,
+        roiW * 4,
         cs,
         kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little
     );
@@ -67,13 +102,12 @@ static CGImageRef renderPageToCGImage(CGPDFDocumentRef doc, size_t pageNum, doub
     }
 
     CGContextSetRGBFillColor(ctx, 1.0, 1.0, 1.0, 1.0);
-    CGContextFillRect(ctx, CGRectMake(0, 0, (CGFloat)width, (CGFloat)height));
+    CGContextFillRect(ctx, CGRectMake(0, 0, (CGFloat)roiW, (CGFloat)roiH));
     CGContextSetInterpolationQuality(ctx, kCGInterpolationHigh);
 
-    // CGPDFPageGetDrawingTransform refuses to scale UP above 1.0x (72 DPI) when target rect > cropBox.
-    // Pre-scale the context from 1:1 page space (pageW x pageH) to target bitmap pixels (width x height),
-    // then apply the 1:1 drawing transform so all rotations and cropBox origins map full-bleed at high DPI.
-    CGContextScaleCTM(ctx, (CGFloat)width / pageW, (CGFloat)height / pageH);
+    // Render directly into the ROI sub-bitmap (avoid allocating/rasterizing cropped-out pixels).
+    CGContextTranslateCTM(ctx, -(CGFloat)blX0, -(CGFloat)blY0);
+    CGContextScaleCTM(ctx, (CGFloat)fullW / pageW, (CGFloat)fullH / pageH);
     CGAffineTransform transform = CGPDFPageGetDrawingTransform(
         page,
         kCGPDFCropBox,
@@ -84,36 +118,32 @@ static CGImageRef renderPageToCGImage(CGPDFDocumentRef doc, size_t pageNum, doub
     CGContextConcatCTM(ctx, transform);
     CGContextDrawPDFPage(ctx, page);
 
-    CGImageRef fullImg = CGBitmapContextCreateImage(ctx);
+    CGImageRef roiImg = CGBitmapContextCreateImage(ctx);
     CGContextRelease(ctx);
-    if (!fullImg) {
+    if (!roiImg) {
         return NULL;
     }
 
-    if (yMax > 0.0 && yMax < 0.999) {
-        size_t cropH = (size_t)fmax(1.0, round((double)height * yMax));
-        if (cropH < height) {
-            CGRect cropRect = CGRectMake(0, 0, (CGFloat)width, (CGFloat)cropH);
-            CGImageRef cropped = CGImageCreateWithImageInRect(fullImg, cropRect);
-            CGImageRelease(fullImg);
-            if (outActualYMax) {
-                *outActualYMax = (double)cropH / (double)height;
-            }
-            return cropped;
-        }
-    }
-
-    if (outActualYMax) {
-        *outActualYMax = 1.0;
-    }
-    return fullImg;
+    if (outAx0) *outAx0 = (double)px0 / (double)fullW;
+    if (outAy0) *outAy0 = (double)py0 / (double)fullH;
+    if (outAw) *outAw = (double)roiW / (double)fullW;
+    if (outAh) *outAh = (double)roiH / (double)fullH;
+    return roiImg;
 }
 
-static NSArray<NSDictionary *> *recognizeImage(CGImageRef image, BOOL fast, double actualYMax, NSArray<NSString *> *languages, NSError **outError) {
+static NSArray<NSDictionary *> *recognizeImage(
+    CGImageRef image,
+    BOOL fast,
+    double ax0,
+    double ay0,
+    double aw,
+    double ah,
+    NSArray<NSString *> *languages,
+    NSError **outError
+) {
     VNRecognizeTextRequest *request = [[VNRecognizeTextRequest alloc] init];
-    // Note: VNRequestTextRecognitionLevelFast on macOS only supports Latin scripts (no zh-Hans/zh-Hant).
-    // Use Fast only when every requested language is supported by Fast; otherwise use Accurate at low DPI (130)
-    // with language correction disabled for fast CJK+Latin ANE scanning.
+    // VNRequestTextRecognitionLevelFast supports Latin/digits (en-US) at ~25-60ms/page.
+    // Use Fast when every requested language is supported by Fast; otherwise Accurate.
     request.recognitionLevel = VNRequestTextRecognitionLevelFast;
     NSArray<NSString *> *fastSupported = [request supportedRecognitionLanguagesAndReturnError:nil];
     BOOL allInFast = (fastSupported.count > 0);
@@ -130,7 +160,7 @@ static NSArray<NSDictionary *> *recognizeImage(CGImageRef image, BOOL fast, doub
         request.recognitionLevel = VNRequestTextRecognitionLevelAccurate;
         request.usesLanguageCorrection = fast ? NO : YES;
     }
-    request.minimumTextHeight = 0.005f;
+    request.minimumTextHeight = (fast && allInFast) ? 0.008f : 0.005f;
 
     NSArray<NSString *> *supported = [request supportedRecognitionLanguagesAndReturnError:nil];
     if (supported.count > 0) {
@@ -169,12 +199,14 @@ static NSArray<NSDictionary *> *recognizeImage(CGImageRef image, BOOL fast, doub
             continue;
         }
         CGRect bb = obs.boundingBox;
-        double x = bb.origin.x;
-        double w = bb.size.width;
-        double yTop = (1.0 - (bb.origin.y + bb.size.height)) * actualYMax;
-        double h = bb.size.height * actualYMax;
+        double x = ax0 + bb.origin.x * aw;
+        double w = bb.size.width * aw;
+        double yTop = ay0 + (1.0 - (bb.origin.y + bb.size.height)) * ah;
+        double h = bb.size.height * ah;
         if (x < 0.0) x = 0.0;
         if (yTop < 0.0) yTop = 0.0;
+        if (x + w > 1.0) w = fmax(0.0, 1.0 - x);
+        if (yTop + h > 1.0) h = fmax(0.0, 1.0 - yTop);
 
         [lines addObject:@{
             @"text": text,
@@ -191,20 +223,44 @@ static NSArray<NSDictionary *> *recognizeImage(CGImageRef image, BOOL fast, doub
 int main(int argc, const char * argv[]) {
     @autoreleasepool {
         if (argc < 5) {
-            fprintf(stderr, "Usage: apple_vision_ocr <pdf_path> <fast|accurate> <y_max> <page1> [page2 ...]\n");
+            fprintf(stderr, "Usage: apple_vision_ocr <pdf_path> <fast|accurate> <roi_spec> <page1> [page2 ...]\n");
             return 2;
         }
 
         NSString *pdfPath = [NSString stringWithUTF8String:argv[1]];
         BOOL fast = (strcmp(argv[2], "fast") == 0);
-        double yMax = atof(argv[3]);
-        if (yMax <= 0.0 || yMax > 1.0) {
-            yMax = 1.0;
+        NSString *roiSpec = [NSString stringWithUTF8String:argv[3]];
+
+        // Parse roi_spec: either legacy scalar yMax ("0.55") or semicolon-separated "x0,y0,x1,y1" list
+        NSMutableArray<NSArray<NSNumber *> *> *rois = [NSMutableArray array];
+        if ([roiSpec containsString:@","]) {
+            NSArray<NSString *> *chunks = [roiSpec componentsSeparatedByString:@";"];
+            for (NSString *chunk in chunks) {
+                NSArray<NSString *> *vals = [chunk componentsSeparatedByString:@","];
+                if (vals.count == 4) {
+                    double x0 = [vals[0] doubleValue];
+                    double y0 = [vals[1] doubleValue];
+                    double x1 = [vals[2] doubleValue];
+                    double y1 = [vals[3] doubleValue];
+                    if (x1 > x0 && y1 > y0) {
+                        [rois addObject:@[@(x0), @(y0), @(x1), @(y1)]];
+                    }
+                }
+            }
+        } else {
+            double yMax = [roiSpec doubleValue];
+            if (yMax <= 0.0 || yMax > 1.0) {
+                yMax = 1.0;
+            }
+            [rois addObject:@[@(0.0), @(0.0), @(1.0), @(yMax)]];
+        }
+        if (rois.count == 0) {
+            [rois addObject:@[@(0.0), @(0.0), @(1.0), @(1.0)]];
         }
 
-        double dpi = fast ? 150.0 : 240.0;
-        double minDim = fast ? 1600.0 : 2400.0;
-        double maxDim = fast ? 2200.0 : 3200.0;
+        double dpi = fast ? 140.0 : 240.0;
+        double minDim = fast ? 1400.0 : 2400.0;
+        double maxDim = fast ? 2000.0 : 3200.0;
 
         NSURL *url = [NSURL fileURLWithPath:pdfPath];
         CGPDFDocumentRef doc = CGPDFDocumentCreateWithURL((__bridge CFURLRef)url);
@@ -241,50 +297,63 @@ int main(int argc, const char * argv[]) {
         }
 
         NSUInteger n = pageNums.count;
-        NSMutableArray *slotResults = [NSMutableArray arrayWithCapacity:n];
+        NSMutableArray<NSMutableArray *> *slotResults = [NSMutableArray arrayWithCapacity:n];
         for (NSUInteger i = 0; i < n; i++) {
-            [slotResults addObject:@[]];
+            [slotResults addObject:[NSMutableArray array]];
         }
 
         dispatch_queue_t queue = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
         dispatch_group_t group = dispatch_group_create();
-        dispatch_semaphore_t sem = dispatch_semaphore_create(4);
+        dispatch_semaphore_t sem = dispatch_semaphore_create(6);
         __block NSString *firstErrorMsg = nil;
         NSLock *errLock = [[NSLock alloc] init];
 
         for (NSUInteger i = 0; i < n; i++) {
             size_t pageNum = (size_t)[pageNums[i] unsignedLongValue];
-            double actualYMax = 1.0;
-            CGImageRef img = renderPageToCGImage(doc, pageNum, dpi, minDim, maxDim, yMax, &actualYMax);
-            if (!img) {
-                [errLock lock];
-                if (!firstErrorMsg) {
-                    firstErrorMsg = [NSString stringWithFormat:@"Failed to render PDF page %zu", pageNum];
+            for (NSArray<NSNumber *> *roi in rois) {
+                double rx0 = [roi[0] doubleValue];
+                double ry0 = [roi[1] doubleValue];
+                double rx1 = [roi[2] doubleValue];
+                double ry1 = [roi[3] doubleValue];
+                double ax0 = 0.0, ay0 = 0.0, aw = 1.0, ah = 1.0;
+                CGImageRef img = renderPageRoiToCGImage(
+                    doc, pageNum, dpi, minDim, maxDim,
+                    rx0, ry0, rx1, ry1,
+                    &ax0, &ay0, &aw, &ah
+                );
+                if (!img) {
+                    [errLock lock];
+                    if (!firstErrorMsg) {
+                        firstErrorMsg = [NSString stringWithFormat:@"Failed to render PDF page %zu", pageNum];
+                    }
+                    [errLock unlock];
+                    break;
                 }
-                [errLock unlock];
+
+                dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+                dispatch_group_async(group, queue, ^{
+                    @autoreleasepool {
+                        NSError *err = nil;
+                        NSArray<NSDictionary *> *lines = recognizeImage(img, fast, ax0, ay0, aw, ah, languages, &err);
+                        CGImageRelease(img);
+                        if (err) {
+                            [errLock lock];
+                            if (!firstErrorMsg) {
+                                firstErrorMsg = err.localizedDescription;
+                            }
+                            [errLock unlock];
+                        } else {
+                            [errLock lock];
+                            [slotResults[i] addObjectsFromArray:lines];
+                            [errLock unlock];
+                        }
+                        dispatch_semaphore_signal(sem);
+                    }
+                });
+            }
+            if (firstErrorMsg) {
                 break;
             }
-
-            dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
-            dispatch_group_async(group, queue, ^{
-                @autoreleasepool {
-                    NSError *err = nil;
-                    NSArray<NSDictionary *> *lines = recognizeImage(img, fast, actualYMax, languages, &err);
-                    CGImageRelease(img);
-                    if (err) {
-                        [errLock lock];
-                        if (!firstErrorMsg) {
-                            firstErrorMsg = err.localizedDescription;
-                        }
-                        [errLock unlock];
-                    } else {
-                        [errLock lock];
-                        slotResults[i] = lines;
-                        [errLock unlock];
-                    }
-                    dispatch_semaphore_signal(sem);
-                }
-            });
         }
 
         dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
@@ -433,6 +502,7 @@ class AppleVisionOcrBackend:
         fast: bool = False,
         languages: Sequence[str] | None = None,
         y_max: float | None = None,
+        rois: Sequence[tuple[float, float, float, float]] | None = None,
     ) -> dict[int, list[LineBox]]:
         unique_pages = sorted({int(p) for p in pages if int(p) >= 1})
         if not unique_pages:
@@ -440,8 +510,19 @@ class AppleVisionOcrBackend:
 
         binary = self.ensure_binary()
         mode = "fast" if fast else "accurate"
-        y_cap = 1.0 if y_max is None else max(0.05, min(1.0, float(y_max)))
-        cmd = [str(binary), str(Path(pdf_path).resolve()), mode, f"{y_cap:.4f}"] + [
+        if rois:
+            roi_parts = [
+                f"{max(0.0, min(1.0, float(x0))):.4f},{max(0.0, min(1.0, float(y0))):.4f},"
+                f"{max(0.0, min(1.0, float(x1))):.4f},{max(0.0, min(1.0, float(y1))):.4f}"
+                for x0, y0, x1, y1 in rois
+                if float(x1) > float(x0) and float(y1) > float(y0)
+            ]
+            roi_spec = ";".join(roi_parts) if roi_parts else "1.0000"
+        else:
+            y_cap = 1.0 if y_max is None else max(0.05, min(1.0, float(y_max)))
+            roi_spec = f"{y_cap:.4f}"
+
+        cmd = [str(binary), str(Path(pdf_path).resolve()), mode, roi_spec] + [
             str(p) for p in unique_pages
         ]
 

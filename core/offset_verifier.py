@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import re
+import time
 import unicodedata
 from collections import Counter
 from pathlib import Path
@@ -11,7 +12,7 @@ import pymupdf
 
 from core.backends.base import OcrBackend
 from core.models import LineBox, OffsetResult, TocNode, VerifyReport
-from core.pdf_engine import get_pages_lines
+from core.pdf_engine import PageOcrCache, get_pages_lines
 from core.toc_parser import compute_page_spans, normalize_toc_levels, valid_monotonic_indices
 
 _CN_NUM = r"[零一二三四五六七八九十百千\d]+"
@@ -191,13 +192,102 @@ def heading_match_score(
     return round(score, 4)
 
 
-def _select_anchors(
+_HEADER_FOOTER_ROIS = ((0.0, 0.0, 1.0, 0.12), (0.0, 0.88, 1.0, 1.0))
+_VERIFY_TOP_ROI = ((0.0, 0.0, 1.0, 0.40),)
+_SKIP_CHAPTER_NUM_RE = re.compile(
+    r"(?:第\s*\d+\s*[篇卷部章节单元]|(?:Part|Chapter|Section|Appendix|Unit)\s+\d+|\d+(?:\.\d+)+|\d+-\d+)",
+    re.IGNORECASE,
+)
+_STANDALONE_INT_RE = re.compile(r"(?<![.\d\-])\b(\d{1,4})\b(?![.\d\-])")
+
+
+def _extract_header_footer_integers(boxes: Sequence[LineBox], total_pages: int) -> set[int]:
+    """Extract standalone printed page integers from top 12% header & bottom 12% footer strips."""
+    nums: set[int] = set()
+    for b in boxes:
+        if not (b.y < 0.13 or b.y_bottom > 0.87):
+            continue
+        cleaned = _SKIP_CHAPTER_NUM_RE.sub(" ", b.text)
+        for m in _STANDALONE_INT_RE.finditer(cleaned):
+            val = int(m.group(1))
+            if 1 <= val <= total_pages:
+                nums.add(val)
+    return nums
+
+
+def _sample_header_footer_offsets(
+    pdf_path: str | Path,
+    *,
+    toc_end: int,
+    total_pages: int,
+    first_toc_page: int,
+    ocr_backend: OcrBackend | None = None,
+    page_cache: PageOcrCache | None = None,
+    sample_count: int = 7,
+) -> tuple[list[tuple[int, int]], float]:
+    """Sample 6-8 evenly spaced body pages, OCR header+footer 12% strips (.fast), and vote pdf_page - num."""
+    t0 = time.perf_counter()
+    start = min(total_pages, max(1, toc_end + 5))
+    end = max(start, min(total_pages, int(total_pages * 0.85)))
+    span = end - start + 1
+    if span <= 0:
+        sample_pages: list[int] = []
+    elif span <= sample_count:
+        sample_pages = list(range(start, end + 1))
+    else:
+        step = (end - start) / max(1, sample_count - 1)
+        sample_pages = sorted({min(end, max(start, int(round(start + i * step)))) for i in range(sample_count)})
+
+    delta_votes: Counter[int] = Counter()
+    max_delta = min(140, max(65, total_pages // 2))
+    if sample_pages:
+        hf_boxes, _ = get_pages_lines(
+            pdf_path,
+            sample_pages,
+            ocr_backend=ocr_backend,
+            fast=True,
+            languages=["en-US"],
+            rois=_HEADER_FOOTER_ROIS,
+            page_cache=page_cache,
+        )
+        for p in sample_pages:
+            page_deltas: set[int] = set()
+            for num in _extract_header_footer_integers(hf_boxes.get(p, []), total_pages):
+                delta = p - num
+                if -10 <= delta <= max_delta:
+                    page_deltas.add(delta)
+            for d in page_deltas:
+                delta_votes[d] += 1
+
+    ranked: list[tuple[int, int]] = sorted(
+        delta_votes.items(),
+        key=lambda kv: (-kv[1], abs(kv[0] - toc_end)),
+    )[:5]
+
+    seen = {d for d, _ in ranked}
+    fallback_delta = max(0, toc_end + 1 - max(1, first_toc_page))
+    for fb in (fallback_delta, toc_end, 0):
+        if fb >= 0 and fb not in seen:
+            ranked.append((fb, 0))
+            seen.add(fb)
+
+    return ranked, round((time.perf_counter() - t0) * 1000.0, 2)
+
+
+_CHAPTER_TAIL_NOISE_RE = re.compile(
+    r"^(?:参考文献|参考资料|习题|思考题|练习|小结|本章小结|软件与进一步阅读|进一步阅读|"
+    r"references|bibliography|problems|exercises|summary|further\s+reading|notes)\b",
+    re.IGNORECASE,
+)
+
+
+def _select_verify_anchors(
     nodes: Sequence[TocNode],
-    max_anchors: int = 8,
+    max_anchors: int = 4,
     *,
     total_pages: int | None = None,
-) -> tuple[list[TocNode], list[TocNode]]:
-    """Select (early_anchors, spread_anchors) from clean monotonic Arabic body TOC entries."""
+) -> list[TocNode]:
+    """Select 3-4 well-spread level-1 (or level-2 fallback) monotonic chapter anchors for short-circuit verify."""
     valid_idx = valid_monotonic_indices(nodes, total_pages) if total_pages and total_pages > 0 else set()
     use_valid_filter = len(valid_idx) >= 2
 
@@ -212,18 +302,22 @@ def _select_anchors(
         and len(_extract_core_and_prefix(n.title)[0]) >= 3
     ]
     if not eligible:
-        return [], []
+        return []
 
-    # Avoid giant OCR-merged multi-entry lines when cleaner titles exist
+    # Exclude mid-page chapter-end items (References/Exercises/Summary) which rarely sit in top 40%
+    non_tail = [n for n in eligible if not _CHAPTER_TAIL_NOISE_RE.match(n.title.strip())]
+    if len(non_tail) >= 3:
+        eligible = non_tail
+
     clean_len = [n for n in eligible if len(n.title) <= 85]
-    if len(clean_len) >= 4:
+    if len(clean_len) >= 3:
         eligible = clean_len
 
-    # Prefer level 1 & 2 headings (chapter/section openings appear cleanly in page upper half)
+    # Prefer level 1 chapter titles first (clean top-of-page openings), falling back to level 1-2
+    l1 = [n for n in eligible if n.level == 1]
     l12 = [n for n in eligible if n.level <= 2]
-    pool = l12 if len(l12) >= 4 else eligible
+    pool = l1 if len(l1) >= 3 else (l12 if len(l12) >= 3 else eligible)
 
-    # Deduplicate by book_page (keep highest-level heading on each printed page)
     by_bp: dict[int, TocNode] = {}
     for n in pool:
         assert n.book_page is not None
@@ -231,22 +325,20 @@ def _select_anchors(
         if prev is None or n.level < prev.level:
             by_bp[n.book_page] = n
     deduped = [by_bp[bp] for bp in sorted(by_bp.keys())]
+    if len(deduped) <= max_anchors:
+        return deduped
 
-    early = [n for n in deduped if n.book_page is not None and n.book_page <= 25][:3]
-    if not early:
-        early = deduped[: min(3, len(deduped))]
-
-    remaining = [n for n in deduped if n not in early]
-    need = max(0, max_anchors - len(early))
-    if len(remaining) <= need:
-        spread = remaining
-    elif need > 0:
-        step = len(remaining) / need
-        spread = [remaining[min(len(remaining) - 1, int(i * step + step * 0.3))] for i in range(need)]
-    else:
-        spread = []
-
-    return early, spread
+    # Spread evenly from early to late book (skip extreme end like Index/References if possible)
+    usable = deduped[:-1] if len(deduped) > max_anchors + 1 else deduped
+    step = (len(usable) - 1) / max(1, max_anchors - 1)
+    picks: list[TocNode] = []
+    used_idx: set[int] = set()
+    for i in range(max_anchors):
+        idx = min(len(usable) - 1, int(round(i * step)))
+        if idx not in used_idx:
+            used_idx.add(idx)
+            picks.append(usable[idx])
+    return picks
 
 
 def auto_detect_offset(
@@ -258,99 +350,75 @@ def auto_detect_offset(
     ocr_backend: OcrBackend | None = None,
     cached_boxes: dict[int, list[LineBox]] | None = None,
     update_cache: bool = False,
+    page_cache: PageOcrCache | None = None,
+    timings_out: dict[str, float] | None = None,
 ) -> OffsetResult:
-    """Detect body page offset (pdf_page = book_page + offset) via 2-phase multi-anchor consensus voting."""
-    early_anchors, spread_anchors = _select_anchors(nodes, max_anchors=8, total_pages=total_pages)
-    all_anchors = early_anchors + spread_anchors
-    if not all_anchors:
+    """Detect body page offset via header+footer integer-diff voting + short-circuit top-40% verification."""
+    anchors = _select_verify_anchors(nodes, max_anchors=4, total_pages=total_pages)
+    if not anchors:
         return OffsetResult(offset=0, total_anchors=0, confidence="low", method="none")
 
-    page_cache: dict[int, list[LineBox]] = dict(cached_boxes or {})
+    cache = page_cache if page_cache is not None else PageOcrCache()
+    if cached_boxes:
+        cache.seed_from_dict(cached_boxes, accurate=False)
 
-    def _ensure_pages(pages: Sequence[int]) -> None:
-        missing = sorted({p for p in pages if 1 <= p <= total_pages and p not in page_cache})
-        if not missing:
-            return
+    first_toc_page = min(
+        (n.book_page for n in nodes if not n.is_roman and not n.is_absolute and n.book_page and n.book_page >= 1),
+        default=1,
+    )
+
+    # Stage 2: Sample 6-8 body pages' header+footer (12%+12%) to rank offset candidates
+    candidates, sample_ms = _sample_header_footer_offsets(
+        pdf_path,
+        toc_end=toc_end,
+        total_pages=total_pages,
+        first_toc_page=first_toc_page,
+        ocr_backend=ocr_backend,
+        page_cache=cache,
+    )
+    if timings_out is not None:
+        timings_out["offset_sample_ms"] = round(timings_out.get("offset_sample_ms", 0.0) + sample_ms, 2)
+
+    # Stage 3: Short-circuit serial candidate verification using top-40% ROI (.accurate)
+    t_ver = time.perf_counter()
+
+    def _get_top40(page_num: int) -> list[LineBox]:
         fetched, _ = get_pages_lines(
             pdf_path,
-            missing,
+            [page_num],
             ocr_backend=ocr_backend,
-            fast=True,
-            y_max=0.55,
+            fast=False,
+            rois=_VERIFY_TOP_ROI,
+            page_cache=cache,
         )
-        page_cache.update(fetched)
+        boxes = fetched.get(page_num, [])
         if update_cache and cached_boxes is not None:
-            cached_boxes.update(fetched)
-
-    # Phase 1: Narrow window discovery right after TOC pages: [toc_end + 1 .. min(total, toc_end + 30)]
-    win_start = max(1, toc_end + 1)
-    win_end = min(total_pages, toc_end + 30)
-    window_pages = list(range(win_start, win_end + 1))
-    _ensure_pages(window_pages)
-
-    candidate_scores: Counter[int] = Counter()
-    phase1_hits: dict[tuple[int, int], float] = {}  # (anchor_idx, delta) -> score
-
-    for a_idx, anchor in enumerate(early_anchors):
-        assert anchor.book_page is not None
-        best_p = None
-        best_s = 0.0
-        for p in window_pages:
-            delta = p - anchor.book_page
-            if delta < -5 or delta > 65:
-                continue
-            s = heading_match_score(anchor.title, page_cache.get(p, []), expected_book_page=anchor.book_page)
-            if s >= 0.55:
-                phase1_hits[(a_idx, delta)] = max(phase1_hits.get((a_idx, delta), 0.0), s)
-                candidate_scores[delta] += 1
-            if s > best_s:
-                best_s = s
-                best_p = p
-        if best_p is not None and best_s >= 0.45 and not any(k[0] == a_idx for k in phase1_hits):
-            delta = best_p - anchor.book_page
-            if -5 <= delta <= 65:
-                candidate_scores[delta] += 1
-
-    # Always include the natural post-TOC candidate (body page 1 == toc_end + 1 -> delta == toc_end)
-    top_candidates = [d for d, _ in candidate_scores.most_common(4)]
-    if toc_end >= 0 and toc_end not in top_candidates:
-        top_candidates.append(toc_end)
-    if 0 not in top_candidates:
-        top_candidates.append(0)
-
-    # Finalize jitter candidates (+-1 around top candidate) BEFORE building full target page set
-    if top_candidates and spread_anchors:
-        lead = top_candidates[0]
-        for jitter in (-1, 1):
-            cand_delta = lead + jitter
-            if cand_delta not in top_candidates:
-                top_candidates.append(cand_delta)
-
-    # Phase 2: Targeted full-book consensus verification across ALL anchors and ALL candidates
-    target_pages: set[int] = set()
-    for delta in top_candidates:
-        for anchor in all_anchors:
-            assert anchor.book_page is not None
-            p = anchor.book_page + delta
-            if toc_end < p <= total_pages:
-                target_pages.add(p)
-
-    _ensure_pages(sorted(target_pages))
+            cached_boxes.setdefault(page_num, boxes)
+        return boxes
 
     votes: dict[int, int] = {}
     score_sums: dict[int, float] = {}
     matches_by_delta: dict[int, list[dict[str, Any]]] = {}
+    tested_by_delta: dict[int, int] = {}
+    hf_votes_map: dict[int, int] = {d: v for d, v in candidates}
 
-    for delta in top_candidates:
+    def _verify_candidate(delta: int, hf_votes: int) -> tuple[bool, int]:
+        """Verify one candidate serially with short-circuit confirm and 2-miss pruning."""
         delta_matches: list[dict[str, Any]] = []
         total_s = 0.0
-        for anchor in all_anchors:
+        tested = 0
+        consecutive_misses = 0
+
+        for anchor in anchors:
             assert anchor.book_page is not None
             p = anchor.book_page + delta
             if not (toc_end < p <= total_pages):
                 continue
-            s = heading_match_score(anchor.title, page_cache.get(p, []), expected_book_page=anchor.book_page)
+            tested += 1
+            boxes = _get_top40(p)
+            s = heading_match_score(anchor.title, boxes, expected_book_page=anchor.book_page)
             if s >= 0.55:
+                consecutive_misses = 0
                 delta_matches.append(
                     {
                         "title": anchor.title,
@@ -361,31 +429,98 @@ def auto_detect_offset(
                     }
                 )
                 total_s += s
+                # Short-circuit confirm rules:
+                # - High-vote HF candidate (>=4): 1 strong hit (>=0.85 w/ >=5 HF votes) or 2 hits confirms immediately
+                if hf_votes >= 4:
+                    if (hf_votes >= 5 and s >= 0.85) or len(delta_matches) >= 2:
+                        break
+                # - Normal candidate: 3 hits (or all available anchors if <3) confirms immediately
+                elif len(delta_matches) >= min(3, len(anchors)):
+                    break
+            else:
+                consecutive_misses += 1
+                # Prune immediately on 2 consecutive misses
+                if consecutive_misses >= 2:
+                    break
+
+        tested_by_delta[delta] = max(1, tested)
         if delta_matches:
             votes[delta] = len(delta_matches)
             score_sums[delta] = total_s
             matches_by_delta[delta] = delta_matches
 
+        confirmed = (
+            (hf_votes >= 4 and ((hf_votes >= 5 and any(m["score"] >= 0.85 for m in delta_matches)) or len(delta_matches) >= 2))
+            or (len(delta_matches) >= min(3, len(anchors)) and tested > 0)
+        )
+        return confirmed, tested
+
+    confirmed_delta: int | None = None
+    for delta, hf_v in candidates:
+        confirmed, _ = _verify_candidate(delta, hf_v)
+        if confirmed:
+            confirmed_delta = delta
+            break
+
+    # Safety net: if book has no printed page numbers AND unusual post-TOC blank gap missed fallbacks,
+    # scan a bounded window [toc_end+1 .. toc_end+16] with the first anchor to discover delta.
+    if confirmed_delta is None and not votes:
+        first_anchor = anchors[0]
+        assert first_anchor.book_page is not None
+        win_pages = list(range(max(1, toc_end + 1), min(total_pages, toc_end + 16) + 1))
+        if win_pages:
+            win_boxes, _ = get_pages_lines(
+                pdf_path,
+                win_pages,
+                ocr_backend=ocr_backend,
+                fast=False,
+                rois=_VERIFY_TOP_ROI,
+                page_cache=cache,
+            )
+            discovered: list[tuple[float, int]] = []
+            for p in win_pages:
+                s = heading_match_score(first_anchor.title, win_boxes.get(p, []), expected_book_page=first_anchor.book_page)
+                if s >= 0.55:
+                    d = p - first_anchor.book_page
+                    if -5 <= d <= 65 and d not in hf_votes_map:
+                        discovered.append((s, d))
+            for _, d in sorted(discovered, reverse=True)[:2]:
+                hf_votes_map[d] = 0
+                confirmed, _ = _verify_candidate(d, 0)
+                if confirmed:
+                    confirmed_delta = d
+                    break
+
+    verify_ms = round((time.perf_counter() - t_ver) * 1000.0, 2)
+    if timings_out is not None:
+        timings_out["offset_verify_ms"] = round(timings_out.get("offset_verify_ms", 0.0) + verify_ms, 2)
+
     if not votes:
         return OffsetResult(
             offset=max(0, toc_end),
-            votes={},
+            votes={d: v for d, v in candidates if v > 0},
             matched_anchors=[],
-            total_anchors=len(all_anchors),
+            total_anchors=len(anchors),
             confidence="low",
-            method="consensus_vote",
+            method="header_footer_short_circuit",
         )
 
-    best_delta = max(
-        votes.keys(),
-        key=lambda d: (votes[d], round(score_sums[d], 3), -abs(d - toc_end)),
+    best_delta = (
+        confirmed_delta
+        if confirmed_delta is not None
+        else max(
+            votes.keys(),
+            key=lambda d: (votes[d], hf_votes_map.get(d, 0), round(score_sums[d], 3), -abs(d - toc_end)),
+        )
     )
     best_votes = votes[best_delta]
-    hit_ratio = best_votes / max(1, len(all_anchors))
+    best_tested = tested_by_delta.get(best_delta, len(anchors))
+    best_hf = hf_votes_map.get(best_delta, 0)
+    hit_ratio = best_votes / max(1, best_tested)
 
-    if best_votes >= 3 and hit_ratio >= 0.50:
+    if confirmed_delta is not None or (best_votes >= 2 and hit_ratio >= 0.60) or (best_hf >= 4 and best_votes >= 1):
         conf = "high"
-    elif best_votes >= 2 or (best_votes == 1 and len(all_anchors) <= 2):
+    elif best_votes >= 1:
         conf = "medium"
     else:
         conf = "low"
@@ -394,9 +529,9 @@ def auto_detect_offset(
         offset=best_delta,
         votes=votes,
         matched_anchors=matches_by_delta[best_delta],
-        total_anchors=len(all_anchors),
+        total_anchors=best_tested,
         confidence=conf,
-        method="consensus_vote",
+        method="header_footer_short_circuit",
     )
 
 
@@ -411,6 +546,7 @@ def resolve_roman_pages(
     roman_anchors: dict[int, int] | None = None,
     ocr_backend: OcrBackend | None = None,
     cached_boxes: dict[int, list[LineBox]] | None = None,
+    page_cache: PageOcrCache | None = None,
 ) -> int | None:
     """Resolve physical PDF pages for Roman front-matter nodes and return inferred Roman page 'i' start (1-based)."""
     roman_nodes = [n for n in nodes if n.is_roman and not n.is_absolute]
@@ -440,17 +576,18 @@ def resolve_roman_pages(
     eff_toc_end = toc_end if toc_end is not None else toc_start
     # Search all non-TOC front-matter pages (both before TOC like Preface and after TOC like Glossary)
     front_pages = [p for p in range(1, front_limit + 1) if not (toc_start <= p <= eff_toc_end)]
-    page_cache: dict[int, list[LineBox]] = dict(cached_boxes or {})
-    missing = [p for p in front_pages if p not in page_cache]
+    page_cache_map: dict[int, list[LineBox]] = dict(cached_boxes or {})
+    missing = [p for p in front_pages if p not in page_cache_map]
     if missing:
         fetched, _ = get_pages_lines(
             pdf_path,
             missing,
             ocr_backend=ocr_backend,
             fast=True,
-            y_max=0.55,
+            y_max=0.45,
+            page_cache=page_cache,
         )
-        page_cache.update(fetched)
+        page_cache_map.update(fetched)
 
     last_assigned_p = 0
     last_roman_val = 0
@@ -476,7 +613,7 @@ def resolve_roman_pages(
             cand_p = node.book_page + inferred_roman_offset
             if (
                 cand_p in eligible_pages
-                and heading_match_score(node.title, page_cache.get(cand_p, [])) >= 0.55
+                and heading_match_score(node.title, page_cache_map.get(cand_p, [])) >= 0.55
             ):
                 node.pdf_page = cand_p
                 node.is_absolute = True
@@ -487,7 +624,7 @@ def resolve_roman_pages(
         best_p = None
         best_s = 0.0
         for p in eligible_pages:
-            s = heading_match_score(node.title, page_cache.get(p, []))
+            s = heading_match_score(node.title, page_cache_map.get(p, []))
             if s > best_s:
                 best_s = s
                 best_p = p
@@ -612,9 +749,13 @@ def verify_toc(
     elif offset_result.method == "manual":
         confidence = "high" if mono_ratio <= 0.03 else ("medium" if mono_ratio <= 0.08 else "low")
     else:
-        if mono_ratio <= 0.03 and (hit_rate >= 0.60 or (matched >= 4 and hit_rate >= 0.50)):
+        if mono_ratio <= 0.03 and (
+            (offset_result.confidence == "high" and matched >= 1 and hit_rate >= 0.60)
+            or hit_rate >= 0.60
+            or (matched >= 4 and hit_rate >= 0.50)
+        ):
             confidence = "high"
-        elif mono_ratio <= 0.08 and (hit_rate >= 0.35 or matched >= 2):
+        elif mono_ratio <= 0.08 and (hit_rate >= 0.35 or matched >= 1):
             confidence = "medium"
         else:
             confidence = "low"

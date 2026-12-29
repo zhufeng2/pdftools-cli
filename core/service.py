@@ -21,8 +21,10 @@ from core.offset_verifier import (
     verify_toc,
 )
 from core.pdf_engine import (
+    PageOcrCache,
     audit_pdf,
     detect_toc_pages,
+    extract_roman_anchors_from_boxes,
     get_outline,
     get_pages_lines,
     has_native_text_layer,
@@ -348,16 +350,24 @@ class PdfTocService:
         want_polish = raw_llm_mode == "polish" or (raw_llm_mode == "polish-scanned" and is_scanned)
 
         ocr = self._get_ocr(preferred=ocr_backend) if is_scanned else None
+        page_cache = PageOcrCache()
         cached_fast_boxes: dict[int, list[LineBox]] = {}
         roman_anchors: dict[int, int] = {}
+        timings_ms: dict[str, float] = {
+            "toc_probe_ms": 0.0,
+            "toc_ocr_ms": 0.0,
+            "offset_sample_ms": 0.0,
+            "offset_verify_ms": 0.0,
+        }
 
-        # Step 1: Locate TOC page range
+        # Step 1: Locate TOC page range (streaming .fast right-strip probe + early stop)
         if toc_pages is not None:
             toc_start, toc_end = int(toc_pages[0]), int(toc_pages[1])
             if not (1 <= toc_start <= toc_end <= total_pages):
                 raise ValueError(f"Invalid --toc-pages range {toc_start}-{toc_end} for {total_pages}-page PDF")
         else:
-            det = detect_toc_pages(p, ocr_backend=ocr)
+            det = detect_toc_pages(p, ocr_backend=ocr, page_cache=page_cache)
+            timings_ms["toc_probe_ms"] = float(det.get("toc_probe_ms", 0.0))
             if not det["found"]:
                 raise RuntimeError(
                     "Could not automatically locate TOC pages in the first 35 pages. "
@@ -368,14 +378,19 @@ class PdfTocService:
             roman_anchors = dict(det.get("roman_anchors", {}))
             cached_fast_boxes = dict(det.get("cached_fast_boxes", {}))
 
-        # Step 2: High-accuracy extraction on TOC pages ONLY
+        # Step 2: Single high-accuracy full-page extraction on TOC pages ONLY (with page cache)
+        t_toc_ocr = time.perf_counter()
         toc_page_list = list(range(toc_start, toc_end + 1))
         toc_boxes, extraction_source = get_pages_lines(
             p,
             toc_page_list,
             ocr_backend=ocr,
             fast=False,
+            page_cache=page_cache,
         )
+        timings_ms["toc_ocr_ms"] = round((time.perf_counter() - t_toc_ocr) * 1000.0, 2)
+        if not roman_anchors:
+            roman_anchors = extract_roman_anchors_from_boxes(toc_boxes)
 
         # Step 3: Parse TOC geometry -> TocNodes (LLM is opt-in or user-configured via ~/.pdftools-cli.json)
         llm_used = False
@@ -435,7 +450,7 @@ class PdfTocService:
         if not nodes:
             raise RuntimeError(f"No TOC entries could be parsed from pages {toc_start}-{toc_end}")
 
-        # Step 4: Offset consensus voting (or manual override)
+        # Step 4: Offset candidate sampling + short-circuit verification (or manual override)
         if offset is not None:
             offset_res = OffsetResult(offset=int(offset), confidence="high", method="manual")
         else:
@@ -447,6 +462,8 @@ class PdfTocService:
                 ocr_backend=ocr,
                 cached_boxes=cached_fast_boxes,
                 update_cache=True,
+                page_cache=page_cache,
+                timings_out=timings_ms,
             )
 
         # Resolve Roman front-matter pages and apply body offset
@@ -460,6 +477,7 @@ class PdfTocService:
             roman_anchors=roman_anchors,
             ocr_backend=ocr,
             cached_boxes=cached_fast_boxes,
+            page_cache=page_cache,
         )
         apply_offset_to_nodes(nodes, offset_res.offset, total_pages)
         report = verify_toc(nodes, offset_result=offset_res, total_pages=total_pages)
@@ -494,6 +512,8 @@ class PdfTocService:
                             ocr_backend=ocr,
                             cached_boxes=cached_fast_boxes,
                             update_cache=True,
+                            page_cache=page_cache,
+                            timings_out=timings_ms,
                         )
                     else:
                         refined_offset_res = offset_res
@@ -507,6 +527,7 @@ class PdfTocService:
                         roman_anchors=roman_anchors,
                         ocr_backend=ocr,
                         cached_boxes=cached_fast_boxes,
+                        page_cache=page_cache,
                     )
                     apply_offset_to_nodes(refined, refined_offset_res.offset, total_pages)
                     refined_report = verify_toc(refined, offset_result=refined_offset_res, total_pages=total_pages)
@@ -603,6 +624,8 @@ class PdfTocService:
                             ocr_backend=ocr,
                             cached_boxes=cached_fast_boxes,
                             update_cache=True,
+                            page_cache=page_cache,
+                            timings_out=timings_ms,
                         )
                     apply_offset_to_nodes(repaired, repaired_offset_res.offset, total_pages)
                     rep_report = verify_toc(repaired, offset_result=repaired_offset_res, total_pages=total_pages)
@@ -657,6 +680,7 @@ class PdfTocService:
             status = "written"
 
         total_ms = round((time.perf_counter() - t_start) * 1000.0, 2)
+        timings_ms["total_ms"] = total_ms
         return {
             "status": status,
             "pdf_path": str(p),
@@ -672,5 +696,7 @@ class PdfTocService:
             "verification": report.to_dict(),
             "write": write_info,
             "elapsed_ms": total_ms,
+            "timings_ms": timings_ms,
+            "ocr_pages_count": page_cache.ocr_page_ops,
             "sample_entries": [n.to_dict() for n in nodes[:8]],
         }

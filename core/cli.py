@@ -92,6 +92,17 @@ def _print_auto(data: dict[str, Any]) -> None:
         f"offset: {off['offset']} (votes={off['votes']}, conf={ver['confidence']}, "
         f"hit={ver['matched_anchors']}/{ver['sampled_anchors']})"
     )
+    timings = data.get("timings_ms")
+    if isinstance(timings, dict) and timings:
+        ocr_ops = data.get("ocr_pages_count")
+        ocr_tag = f", ocr_ops={ocr_ops}" if ocr_ops is not None else ""
+        print(
+            f"  Timings: probe={timings.get('toc_probe_ms', 0):.0f}ms, "
+            f"toc_ocr={timings.get('toc_ocr_ms', 0):.0f}ms, "
+            f"off_sample={timings.get('offset_sample_ms', 0):.0f}ms, "
+            f"off_verify={timings.get('offset_verify_ms', 0):.0f}ms, "
+            f"total={timings.get('total_ms', data.get('elapsed_ms', 0)):.0f}ms{ocr_tag}"
+        )
     if data.get("write"):
         w = data["write"]
         print(

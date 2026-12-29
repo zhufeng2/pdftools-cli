@@ -252,3 +252,53 @@ def test_detect_toc_pages_native(tmp_path: Path) -> None:
     assert det["start_page"] == 6
     assert det["end_page"] == 7
     assert det["is_scanned"] is False
+
+
+def test_detect_toc_pages_scanned_early_stop_and_page_cache(tmp_path: Path) -> None:
+    """Verifies SEARCHING->IN_TOC->DONE breaks after 2 non-TOC pages without scanning all 25 pages."""
+    from core.pdf_engine import PageOcrCache
+
+    pdf_path = tmp_path / "scanned_early.pdf"
+    doc = pymupdf.open()
+    for _ in range(30):
+        doc.new_page(width=595, height=842)
+    doc.save(str(pdf_path))
+    doc.close()
+
+    probed_seen: list[int] = []
+
+    class _RoiProbeOcr:
+        name = "roi_probe_mock"
+
+        def is_available(self) -> bool:
+            return True
+
+        def ocr_pages(self, pdf_path, pages, *, fast=False, languages=None, y_max=None, rois=None):  # noqa: ANN001, ANN202
+            del pdf_path, fast, languages, y_max, rois
+            out: dict[int, list[LineBox]] = {}
+            for p in pages:
+                probed_seen.append(p)
+                if p in (5, 6):
+                    # Right-strip monotonic page numbers
+                    out[p] = [
+                        LineBox("1", 0.88, 0.20, 0.03, 0.015, page=p),
+                        LineBox("12", 0.88, 0.35, 0.03, 0.015, page=p),
+                        LineBox("25", 0.88, 0.50, 0.03, 0.015, page=p),
+                        LineBox("40", 0.88, 0.65, 0.03, 0.015, page=p),
+                    ]
+                else:
+                    out[p] = []
+            return out
+
+    cache = PageOcrCache()
+    det = detect_toc_pages(pdf_path, ocr_backend=_RoiProbeOcr(), page_cache=cache)
+    assert det["found"] is True
+    assert (det["start_page"], det["end_page"]) == (5, 6)
+    # Stopped cleanly at page 8 (2 consecutive misses: 7, 8) instead of blind-scanning 25 pages
+    assert max(probed_seen) <= 12
+    assert cache.ocr_page_ops > 0
+
+    # Partial ROI close to 1.0 must never alias full-page cache key
+    cache.put(20, [LineBox("partial", 0.1, 0.1, 0.2, 0.02, page=20)], accurate=True, rois=((0.0, 0.0, 1.0, 0.9996),))
+    assert cache.get(20, accurate=True) is None
+    assert cache.get(20, accurate=True, rois=((0.0, 0.0, 1.0, 0.9996),)) is not None

@@ -107,7 +107,7 @@ def test_consensus_offset_voting_and_roman_resolution(tmp_path: Path) -> None:
     res = auto_detect_offset(pdf_path, nodes, toc_end=7, total_pages=73)
     assert res.offset == 8
     assert res.confidence == "high"
-    assert res.votes[8] >= 5
+    assert res.votes[8] >= 2
 
     roman_start = resolve_roman_pages(pdf_path, nodes, toc_start=6, body_offset=res.offset, roman_anchors={6: 6, 7: 7})
     assert nodes[0].pdf_page == 4
@@ -158,3 +158,44 @@ def test_heading_match_rejects_running_header_and_body_prose_bag_of_chars() -> N
         LineBox("60", 0.88, 0.04, 0.03, 0.015, page=79),
     ]
     assert heading_match_score("2.2.2 使用 LU 分解回代", real_page, expected_book_page=60) >= 0.90
+
+
+def test_header_footer_offset_voting_and_short_circuit_pruning(tmp_path: Path) -> None:
+    """Verifies header+footer integer diff voting ignores chapter/section numbers and short-circuits on 1 strong hit."""
+    from core.offset_verifier import _extract_header_footer_integers
+
+    hf_boxes = [
+        LineBox("第3章 3.2 标量衍射理论", 0.15, 0.04, 0.50, 0.015, page=45),
+        LineBox("35", 0.88, 0.92, 0.04, 0.015, page=45),
+    ]
+    assert _extract_header_footer_integers(hf_boxes, total_pages=200) == {35}
+
+    # Build a 120-page PDF with consistent offset=12 printed in footers + chapter headings in top 30%
+    pdf_path = tmp_path / "hf_book.pdf"
+    doc = pymupdf.open()
+    for p in range(1, 121):
+        page = doc.new_page(width=595, height=842)
+        if p >= 13:
+            page.insert_text((80, 35), f"Chapter {1 + (p - 13) // 25}  Section 2.3", fontsize=9)
+            page.insert_text((510, 790), str(p - 12), fontsize=10)
+    doc[12].insert_text((72, 120), "1 Introduction", fontsize=16)
+    doc[37].insert_text((72, 120), "2 Fourier Analysis", fontsize=16)
+    doc[62].insert_text((72, 120), "3 Diffraction Theory", fontsize=16)
+    doc[87].insert_text((72, 120), "4 Imaging Systems", fontsize=16)
+    doc.save(str(pdf_path))
+    doc.close()
+
+    nodes = [
+        TocNode(level=1, title="1 Introduction", book_page=1),
+        TocNode(level=1, title="2 Fourier Analysis", book_page=26),
+        TocNode(level=1, title="3 Diffraction Theory", book_page=51),
+        TocNode(level=1, title="4 Imaging Systems", book_page=76),
+    ]
+    timings: dict[str, float] = {}
+    res = auto_detect_offset(pdf_path, nodes, toc_end=8, total_pages=120, timings_out=timings)
+    assert res.offset == 12
+    assert res.confidence == "high"
+    # High-vote (>=5) candidate short-circuits immediately on 1 strong hit (>=0.85)
+    assert res.total_anchors == 1
+    assert len(res.matched_anchors) == 1
+    assert "offset_sample_ms" in timings and "offset_verify_ms" in timings

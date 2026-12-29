@@ -130,12 +130,17 @@ def _words_to_line_boxes(
     page_num: int,
     img_w: float,
     img_h: float,
-    actual_y_max: float,
+    actual_y_max: float = 1.0,
+    roi_bounds: tuple[float, float, float, float] | None = None,
 ) -> list[LineBox]:
     """Convert WinRT OcrLine/OcrWord rects into normalized LineBoxes, splitting wide column gutters."""
     boxes: list[LineBox] = []
     safe_w = max(1.0, float(img_w))
     safe_h = max(1.0, float(img_h))
+    if roi_bounds is not None:
+        ax0, ay0, aw, ah = roi_bounds
+    else:
+        ax0, ay0, aw, ah = 0.0, 0.0, 1.0, actual_y_max
 
     for line in lines_data:
         words = list(line.get("words") or [])
@@ -190,10 +195,10 @@ def _words_to_line_boxes(
             min_y = min(float(w["y"]) for w in seg)
             max_x = max(float(w["x"]) + float(w["w"]) for w in seg)
             max_y = max(float(w["y"]) + float(w["h"]) for w in seg)
-            x0 = max(0.0, min_x / safe_w)
-            x1 = min(1.0, max_x / safe_w)
-            y0 = max(0.0, (min_y / safe_h) * actual_y_max)
-            y1 = min(actual_y_max, (max_y / safe_h) * actual_y_max)
+            x0 = max(0.0, min(1.0, ax0 + (min_x / safe_w) * aw))
+            x1 = max(x0, min(1.0, ax0 + (max_x / safe_w) * aw))
+            y0 = max(0.0, min(1.0, ay0 + (min_y / safe_h) * ah))
+            y1 = max(y0, min(1.0, ay0 + (max_y / safe_h) * ah))
             boxes.append(
                 LineBox(
                     text=cleaned,
@@ -348,7 +353,7 @@ class WindowsWinRtOcrBackend:
     def _ocr_in_process(
         self,
         flavor: str,
-        rendered: list[tuple[int, bytes, int, int, float]],
+        rendered: list[tuple[int, bytes, int, int, Any]],
         *,
         languages: Sequence[str] | None = None,
     ) -> dict[int, list[LineBox]]:
@@ -368,7 +373,7 @@ class WindowsWinRtOcrBackend:
             for eng in engines:
                 engine_pool.put_nowait(eng)
 
-            async def _one(page_num: int, rgba_bytes: bytes, w: int, h: int, actual_y: float) -> tuple[int, list[LineBox]]:
+            async def _one(page_num: int, rgba_bytes: bytes, w: int, h: int, bounds_spec: Any) -> tuple[int, list[LineBox]]:
                 eng = await engine_pool.get()
                 try:
                     writer = writer_cls()
@@ -395,16 +400,31 @@ class WindowsWinRtOcrBackend:
                             }
                         )
                     lines_data.append({"text": str(line.text), "words": words_out})
-                return page_num, _words_to_line_boxes(
-                    lines_data,
-                    page_num=page_num,
-                    img_w=w,
-                    img_h=h,
-                    actual_y_max=actual_y,
-                )
+                if isinstance(bounds_spec, tuple):
+                    boxes = _words_to_line_boxes(
+                        lines_data,
+                        page_num=page_num,
+                        img_w=w,
+                        img_h=h,
+                        roi_bounds=bounds_spec,
+                    )
+                else:
+                    boxes = _words_to_line_boxes(
+                        lines_data,
+                        page_num=page_num,
+                        img_w=w,
+                        img_h=h,
+                        actual_y_max=float(bounds_spec),
+                    )
+                return page_num, boxes
 
             pairs = await asyncio.gather(*(_one(*item) for item in rendered))
-            return dict(pairs)
+            merged: dict[int, list[LineBox]] = {}
+            for p_num, p_boxes in pairs:
+                merged.setdefault(p_num, []).extend(p_boxes)
+            for p_boxes in merged.values():
+                p_boxes.sort(key=lambda b: (round(b.y, 3), b.x))
+            return merged
 
         try:
             asyncio.get_running_loop()
@@ -429,7 +449,7 @@ class WindowsWinRtOcrBackend:
         dpi: float,
         min_dim: float,
         max_dim: float,
-        y_cap: float,
+        roi_list: list[tuple[float, float, float, float]],
         languages: Sequence[str] | None = None,
     ) -> dict[int, list[LineBox]]:
         ps_exe = _find_powershell5()
@@ -438,7 +458,7 @@ class WindowsWinRtOcrBackend:
 
         with tempfile.TemporaryDirectory(prefix="pdftools_winocr_") as tmp_dir:
             tmp_root = Path(tmp_dir)
-            page_meta: dict[int, tuple[int, int, float]] = {}
+            item_meta: dict[str, tuple[int, int, int, tuple[float, float, float, float]]] = {}
             manifest_pages: list[dict[str, Any]] = []
 
             with pymupdf.open(str(pdf_path)) as doc:
@@ -449,21 +469,37 @@ class WindowsWinRtOcrBackend:
                     page = doc[p - 1]
                     rect = page.rect
                     mat = _compute_render_matrix(page, dpi=dpi, min_dim=min_dim, max_dim=max_dim)
-                    clip = (
-                        pymupdf.Rect(rect.x0, rect.y0, rect.x1, rect.y0 + rect.height * y_cap)
-                        if y_cap < 0.999
-                        else None
-                    )
-                    pix = page.get_pixmap(matrix=mat, clip=clip, alpha=False)
-                    img_path = tmp_root / f"page_{p}.png"
-                    pix.save(str(img_path))
-                    if clip is not None:
-                        full_height = max(1, (rect * mat).irect.height)
-                        actual_y = min(1.0, pix.height / float(full_height))
-                    else:
-                        actual_y = 1.0
-                    page_meta[p] = (pix.width, pix.height, actual_y)
-                    manifest_pages.append({"page": p, "path": str(img_path)})
+                    full_irect = (rect * mat).irect
+                    full_w = max(1.0, float(full_irect.width))
+                    full_h = max(1.0, float(full_irect.height))
+                    for r_idx, (rx0, ry0, rx1, ry1) in enumerate(roi_list):
+                        is_full = rx0 <= 0.001 and ry0 <= 0.001 and rx1 >= 0.999 and ry1 >= 0.999
+                        clip = (
+                            None
+                            if is_full
+                            else pymupdf.Rect(
+                                rect.x0 + rect.width * rx0,
+                                rect.y0 + rect.height * ry0,
+                                rect.x0 + rect.width * rx1,
+                                rect.y0 + rect.height * ry1,
+                            )
+                        )
+                        pix = page.get_pixmap(matrix=mat, clip=clip, alpha=False)
+                        key = f"{p}_{r_idx}"
+                        img_path = tmp_root / f"page_{key}.png"
+                        pix.save(str(img_path))
+                        if clip is not None:
+                            c_irect = (clip * mat).irect
+                            bounds = (
+                                max(0.0, (c_irect.x0 - full_irect.x0) / full_w),
+                                max(0.0, (c_irect.y0 - full_irect.y0) / full_h),
+                                min(1.0, pix.width / full_w),
+                                min(1.0, pix.height / full_h),
+                            )
+                        else:
+                            bounds = (0.0, 0.0, 1.0, 1.0)
+                        item_meta[key] = (p, pix.width, pix.height, bounds)
+                        manifest_pages.append({"page": key, "path": str(img_path)})
 
             if not manifest_pages:
                 return {}
@@ -502,15 +538,19 @@ class WindowsWinRtOcrBackend:
             payload = json.loads(proc.stdout)
             raw_pages = payload.get("pages", {})
             result: dict[int, list[LineBox]] = {}
-            for p, (w, h, actual_y) in page_meta.items():
-                lines_data = raw_pages.get(str(p), [])
-                result[p] = _words_to_line_boxes(
-                    lines_data,
-                    page_num=p,
-                    img_w=w,
-                    img_h=h,
-                    actual_y_max=actual_y,
+            for key, (p, w, h, bounds) in item_meta.items():
+                lines_data = raw_pages.get(key, raw_pages.get(str(p), []))
+                result.setdefault(p, []).extend(
+                    _words_to_line_boxes(
+                        lines_data,
+                        page_num=p,
+                        img_w=w,
+                        img_h=h,
+                        roi_bounds=bounds,
+                    )
                 )
+            for p_boxes in result.values():
+                p_boxes.sort(key=lambda b: (round(b.y, 3), b.x))
             return result
 
     def ocr_pages(
@@ -521,19 +561,33 @@ class WindowsWinRtOcrBackend:
         fast: bool = False,
         languages: Sequence[str] | None = None,
         y_max: float | None = None,
+        rois: Sequence[tuple[float, float, float, float]] | None = None,
     ) -> dict[int, list[LineBox]]:
         unique_pages = sorted({int(p) for p in pages if int(p) >= 1})
         if not unique_pages:
             return {}
 
-        dpi = 150.0 if fast else 220.0
+        dpi = 140.0 if fast else 220.0
         min_dim = 1400.0 if fast else 2000.0
-        max_dim = 2200.0 if fast else 2800.0
-        y_cap = 1.0 if y_max is None else max(0.05, min(1.0, float(y_max)))
+        max_dim = 2000.0 if fast else 2800.0
+        if rois:
+            roi_list = [
+                (
+                    max(0.0, min(1.0, float(x0))),
+                    max(0.0, min(1.0, float(y0))),
+                    max(0.0, min(1.0, float(x1))),
+                    max(0.0, min(1.0, float(y1))),
+                )
+                for x0, y0, x1, y1 in rois
+                if float(x1) > float(x0) and float(y1) > float(y0)
+            ] or [(0.0, 0.0, 1.0, 1.0)]
+        else:
+            y_cap = 1.0 if y_max is None else max(0.05, min(1.0, float(y_max)))
+            roi_list = [(0.0, 0.0, 1.0, y_cap)]
 
         flavor = None if self._prefer_powershell else _detect_winrt_python_flavor()
         if flavor is not None:
-            rendered: list[tuple[int, bytes, int, int, float]] = []
+            rendered: list[tuple[int, bytes, int, int, Any]] = []
             with pymupdf.open(str(pdf_path)) as doc:
                 total = len(doc)
                 for p in unique_pages:
@@ -542,19 +596,37 @@ class WindowsWinRtOcrBackend:
                     page = doc[p - 1]
                     rect = page.rect
                     mat = _compute_render_matrix(page, dpi=dpi, min_dim=min_dim, max_dim=max_dim)
-                    clip = (
-                        pymupdf.Rect(rect.x0, rect.y0, rect.x1, rect.y0 + rect.height * y_cap)
-                        if y_cap < 0.999
-                        else None
-                    )
-                    rgb_pix = page.get_pixmap(matrix=mat, clip=clip, alpha=False)
-                    rgba_pix = pymupdf.Pixmap(rgb_pix, 1)
-                    if clip is not None:
-                        full_height = max(1, (rect * mat).irect.height)
-                        actual_y = min(1.0, rgba_pix.height / float(full_height))
-                    else:
-                        actual_y = 1.0
-                    rendered.append((p, bytes(rgba_pix.samples), rgba_pix.width, rgba_pix.height, actual_y))
+                    full_irect = (rect * mat).irect
+                    full_w = max(1.0, float(full_irect.width))
+                    full_h = max(1.0, float(full_irect.height))
+                    for rx0, ry0, rx1, ry1 in roi_list:
+                        is_full = rx0 <= 0.001 and ry0 <= 0.001 and rx1 >= 0.999 and ry1 >= 0.999
+                        clip = (
+                            None
+                            if is_full
+                            else pymupdf.Rect(
+                                rect.x0 + rect.width * rx0,
+                                rect.y0 + rect.height * ry0,
+                                rect.x0 + rect.width * rx1,
+                                rect.y0 + rect.height * ry1,
+                            )
+                        )
+                        rgb_pix = page.get_pixmap(matrix=mat, clip=clip, alpha=False)
+                        rgba_pix = pymupdf.Pixmap(rgb_pix, 1)
+                        if clip is not None:
+                            c_irect = (clip * mat).irect
+                            if rois is None:
+                                bounds: Any = min(1.0, rgba_pix.height / full_h)
+                            else:
+                                bounds = (
+                                    max(0.0, (c_irect.x0 - full_irect.x0) / full_w),
+                                    max(0.0, (c_irect.y0 - full_irect.y0) / full_h),
+                                    min(1.0, rgba_pix.width / full_w),
+                                    min(1.0, rgba_pix.height / full_h),
+                                )
+                        else:
+                            bounds = 1.0 if rois is None else (0.0, 0.0, 1.0, 1.0)
+                        rendered.append((p, bytes(rgba_pix.samples), rgba_pix.width, rgba_pix.height, bounds))
             if not rendered:
                 return {}
             return self._ocr_in_process(flavor, rendered, languages=languages)
@@ -565,6 +637,6 @@ class WindowsWinRtOcrBackend:
             dpi=dpi,
             min_dim=min_dim,
             max_dim=max_dim,
-            y_cap=y_cap,
+            roi_list=roi_list,
             languages=languages,
         )
