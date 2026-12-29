@@ -96,12 +96,15 @@ jobs:
             }
           }
 
-          cmake -S RapidOcrNcnn -B build -G "Visual Studio 17 2022" -A x64 `
+          cmake -S RapidOcrNcnn -B build -G "Visual Studio 17 2022" -T "v142,host=x64" -A x64 `
             -DCMAKE_POLICY_VERSION_MINIMUM=3.5 `
             -DCMAKE_BUILD_TYPE=Release `
             -DOCR_OUTPUT=BIN `
             -DOCR_VULKAN=GPU `
-            -DOCR_BUILD_CRT=True 2>&1 | Tee-Object -FilePath "cmake_configure.log"
+            -DOCR_BUILD_CRT=True `
+            -DOpenCV_ARCH=x64 `
+            -DOpenCV_RUNTIME=vc16 `
+            -DOpenCV_STATIC=ON 2>&1 | Tee-Object -FilePath "cmake_configure.log"
           if ($LASTEXITCODE -ne 0) {
             Emit-BuildErrors "cmake_configure.log" "CMake configure"
             exit $LASTEXITCODE
