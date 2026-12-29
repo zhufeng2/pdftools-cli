@@ -1,6 +1,7 @@
 """Stateless PdfTocService layer shared by CLI and future Web/FastAPI adapters."""
 from __future__ import annotations
 
+import math
 import re
 import time
 from pathlib import Path
@@ -72,6 +73,8 @@ def _structural_red_flags(
 def _resolve_pdf_path(pdf_path: str | Path) -> Path:
     """Resolve a PDF file path, handling zotero:<key|query>, ~, single-PDF folders, and soft-wrapped paths."""
     raw = str(pdf_path).strip()
+    if not raw:
+        raise ValueError("PDF path must not be empty")
     if raw.lower().startswith("zotero:"):
         from core.zotero import resolve_zotero_pdf
 
@@ -258,6 +261,8 @@ class PdfTocService:
     def audit(self, target_path: str | Path) -> dict[str, Any]:
         """Audit a single PDF or all PDFs recursively under a directory."""
         raw = str(target_path).strip()
+        if not raw:
+            raise ValueError("Audit target path must not be empty")
         if raw.lower().startswith("zotero:"):
             return audit_pdf(_resolve_pdf_path(raw))
         p = Path(raw).expanduser().resolve()
@@ -266,7 +271,7 @@ class PdfTocService:
         if not p.is_dir():
             raise FileNotFoundError(f"Path not found: {p}")
 
-        pdfs = sorted(p.rglob("*.pdf"))
+        pdfs = sorted(f for f in p.rglob("*") if f.is_file() and f.suffix.lower() == ".pdf")
         reports = [audit_pdf(pdf) for pdf in pdfs]
         healthy_count = sum(1 for r in reports if r["healthy"])
         return {
@@ -334,6 +339,11 @@ class PdfTocService:
             is_scanned = not has_native_text_layer(doc, list(range(1, min(25, total_pages) + 1)))
 
         raw_llm_mode = (llm_mode or get_default_llm_mode(default="off")).strip().lower()
+        valid_llm_modes = ("off", "never", "polish", "polish-scanned", "auto", "always")
+        if raw_llm_mode not in valid_llm_modes:
+            raise ValueError(
+                f"Invalid LLM mode {raw_llm_mode!r}; choose from: {', '.join(valid_llm_modes)}"
+            )
         llm_enabled = raw_llm_mode not in ("off", "never")
         want_polish = raw_llm_mode == "polish" or (raw_llm_mode == "polish-scanned" and is_scanned)
 
@@ -402,7 +412,7 @@ class PdfTocService:
         else:
             nodes = parse_toc_boxes(toc_boxes)
 
-        if not nodes and llm_enabled:
+        if not nodes and llm_enabled and not llm_used:
             llm = self._get_llm(
                 provider=llm_provider,
                 model=llm_model,
@@ -411,13 +421,10 @@ class PdfTocService:
                 confirm_callback=llm_confirm_callback,
             )
             if llm.is_available():
-                try:
-                    nodes = _invoke_refine(llm)
-                    llm_used = True
-                    llm_model_used = getattr(llm, "last_model_used", llm.name)
-                    llm_usage = dict(getattr(llm, "last_usage", {}) or {})
-                except TokenBudgetExceededError:
-                    pass
+                nodes = _invoke_refine(llm)
+                llm_used = True
+                llm_model_used = getattr(llm, "last_model_used", llm.name)
+                llm_usage = dict(getattr(llm, "last_usage", {}) or {})
 
         if not nodes:
             raise RuntimeError(f"No TOC entries could be parsed from pages {toc_start}-{toc_end}")
@@ -442,12 +449,14 @@ class PdfTocService:
             toc_start=toc_start,
             toc_end=toc_end,
             body_offset=offset_res.offset,
+            total_pages=total_pages,
             roman_anchors=roman_anchors,
             ocr_backend=ocr,
             cached_boxes=cached_fast_boxes,
         )
         apply_offset_to_nodes(nodes, offset_res.offset, total_pages)
         report = verify_toc(nodes, offset_result=offset_res, total_pages=total_pages)
+        orchestration_warnings: list[str] = []
 
         # 5-signal structural quality gate: escalate messy/unseen publisher layouts to LLM refine
         red_flags = _structural_red_flags(nodes, report, total_pages)
@@ -466,7 +475,7 @@ class PdfTocService:
                         hint_msg=f"offset={offset_res.offset}; flags={','.join(red_flags)}",
                     )
                 except TokenBudgetExceededError as exc:
-                    report.warnings.append(str(exc))
+                    orchestration_warnings.append(str(exc))
                     refined = []
                 if refined:
                     resolve_roman_pages(
@@ -475,6 +484,7 @@ class PdfTocService:
                         toc_start=toc_start,
                         toc_end=toc_end,
                         body_offset=offset_res.offset,
+                        total_pages=total_pages,
                         roman_anchors=roman_anchors,
                         ocr_backend=ocr,
                         cached_boxes=cached_fast_boxes,
@@ -482,7 +492,13 @@ class PdfTocService:
                     apply_offset_to_nodes(refined, offset_res.offset, total_pages)
                     refined_report = verify_toc(refined, offset_result=offset_res, total_pages=total_pages)
                     refined_flags = _structural_red_flags(refined, refined_report, total_pages)
-                    if (
+                    no_validity_regression = (
+                        not refined_report.out_of_range_issues
+                        and len(refined_report.monotonicity_issues) <= len(report.monotonicity_issues)
+                        and not (refined_report.confidence == "low" and report.confidence != "low")
+                        and (not report.ok or len(refined) >= max(1, math.ceil(len(nodes) * 0.8)))
+                    )
+                    if no_validity_regression and (
                         len(refined_flags) < len(red_flags)
                         or (refined_report.ok and not report.ok)
                         or len(refined_report.monotonicity_issues) < len(report.monotonicity_issues)
@@ -510,15 +526,16 @@ class PdfTocService:
                         hint=f"offset={offset_res.offset},scanned={is_scanned}",
                     )
                 except TokenBudgetExceededError as exc:
-                    report.warnings.append(str(exc))
+                    orchestration_warnings.append(str(exc))
                     polished = []
-                if polished and len(polished) >= max(1, int(len(nodes) * 0.85)):
+                if polished and len(polished) == len(nodes):
                     resolve_roman_pages(
                         p,
                         polished,
                         toc_start=toc_start,
                         toc_end=toc_end,
                         body_offset=offset_res.offset,
+                        total_pages=total_pages,
                         roman_anchors=roman_anchors,
                         ocr_backend=ocr,
                         cached_boxes=cached_fast_boxes,
@@ -533,6 +550,11 @@ class PdfTocService:
                         llm_used = True
                         llm_model_used = getattr(llm, "last_model_used", llm.name)
                         llm_usage = dict(getattr(llm, "last_usage", {}) or {})
+
+        if orchestration_warnings:
+            for warn in orchestration_warnings:
+                if warn not in report.warnings:
+                    report.warnings.append(warn)
 
         # Step 5: Optional interactive editor hook (--edit)
         if edit_callback is not None:

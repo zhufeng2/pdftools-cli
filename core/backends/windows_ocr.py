@@ -330,46 +330,55 @@ class WindowsWinRtOcrBackend:
         languages: Sequence[str] | None = None,
     ) -> dict[int, list[LineBox]]:
         ocr_cls, lang_cls, (bmp_cls, fmt_enum, alpha_enum), writer_cls = self._load_winrt_modules(flavor)
-        engine = self._create_winrt_engine(ocr_cls, lang_cls, languages)
+        # Windows.Media.Ocr.OcrEngine allows only ONE RecognizeAsync call per instance at a time
+        # (concurrent calls on a shared engine raise WinError -2147467260). Allocate one independent
+        # engine per concurrent worker slot.
+        pool_size = max(1, min(4, len(rendered)))
+        engines = [self._create_winrt_engine(ocr_cls, lang_cls, languages) for _ in range(pool_size)]
 
         rgba_fmt = getattr(fmt_enum, "RGBA8", getattr(fmt_enum, "rgba8", None))
         bgra_fmt = getattr(fmt_enum, "BGRA8", getattr(fmt_enum, "bgra8", None))
         straight_alpha = getattr(alpha_enum, "STRAIGHT", getattr(alpha_enum, "straight", None))
 
         async def _run_batch() -> dict[int, list[LineBox]]:
-            sem = asyncio.Semaphore(4)
+            engine_pool: asyncio.Queue[Any] = asyncio.Queue()
+            for eng in engines:
+                engine_pool.put_nowait(eng)
 
             async def _one(page_num: int, rgba_bytes: bytes, w: int, h: int, actual_y: float) -> tuple[int, list[LineBox]]:
-                async with sem:
+                eng = await engine_pool.get()
+                try:
                     writer = writer_cls()
                     writer.write_bytes(rgba_bytes)
                     buf = writer.detach_buffer()
                     sbmp = bmp_cls.create_copy_from_buffer(buf, rgba_fmt, w, h, straight_alpha)
                     if bgra_fmt is not None and bgra_fmt != rgba_fmt:
                         sbmp = bmp_cls.convert(sbmp, bgra_fmt)
-                    res = await engine.recognize_async(sbmp)
-                    lines_data: list[dict[str, Any]] = []
-                    for line in res.lines:
-                        words_out = []
-                        for word in line.words:
-                            r = word.bounding_rect
-                            words_out.append(
-                                {
-                                    "t": str(word.text),
-                                    "x": float(r.x),
-                                    "y": float(r.y),
-                                    "w": float(r.width),
-                                    "h": float(r.height),
-                                }
-                            )
-                        lines_data.append({"text": str(line.text), "words": words_out})
-                    return page_num, _words_to_line_boxes(
-                        lines_data,
-                        page_num=page_num,
-                        img_w=w,
-                        img_h=h,
-                        actual_y_max=actual_y,
-                    )
+                    res = await eng.recognize_async(sbmp)
+                finally:
+                    engine_pool.put_nowait(eng)
+                lines_data: list[dict[str, Any]] = []
+                for line in res.lines:
+                    words_out = []
+                    for word in line.words:
+                        r = word.bounding_rect
+                        words_out.append(
+                            {
+                                "t": str(word.text),
+                                "x": float(r.x),
+                                "y": float(r.y),
+                                "w": float(r.width),
+                                "h": float(r.height),
+                            }
+                        )
+                    lines_data.append({"text": str(line.text), "words": words_out})
+                return page_num, _words_to_line_boxes(
+                    lines_data,
+                    page_num=page_num,
+                    img_w=w,
+                    img_h=h,
+                    actual_y_max=actual_y,
+                )
 
             pairs = await asyncio.gather(*(_one(*item) for item in rendered))
             return dict(pairs)

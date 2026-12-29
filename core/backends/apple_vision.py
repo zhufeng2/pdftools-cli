@@ -257,7 +257,12 @@ int main(int argc, const char * argv[]) {
             double actualYMax = 1.0;
             CGImageRef img = renderPageToCGImage(doc, pageNum, dpi, minDim, maxDim, yMax, &actualYMax);
             if (!img) {
-                continue;
+                [errLock lock];
+                if (!firstErrorMsg) {
+                    firstErrorMsg = [NSString stringWithFormat:@"Failed to render PDF page %zu", pageNum];
+                }
+                [errLock unlock];
+                break;
             }
 
             dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
@@ -315,21 +320,37 @@ def _source_hash() -> str:
     return hashlib.sha256(APPLE_VISION_OBJC_SRC.encode("utf-8")).hexdigest()[:12]
 
 
+def _is_secure_owned_dir(path: Path) -> bool:
+    if path.is_symlink() or not path.is_dir():
+        return False
+    if hasattr(os, "getuid"):
+        st = path.lstat()
+        if st.st_uid != os.getuid():
+            return False
+    return True
+
+
 def _resolve_cache_dir() -> Path:
+    uid_tag = str(os.getuid()) if hasattr(os, "getuid") else "user"
     candidates = [
         Path.home() / ".cache" / "pdftools-cli",
-        Path(tempfile.gettempdir()) / "pdftools_cli_cache",
+        Path(tempfile.gettempdir()) / f"pdftools_cli_cache_{uid_tag}",
     ]
     for candidate in candidates:
         try:
-            candidate.mkdir(parents=True, exist_ok=True)
+            if candidate.exists() and not _is_secure_owned_dir(candidate):
+                continue
+            candidate.mkdir(mode=0o700, parents=True, exist_ok=True)
+            os.chmod(candidate, 0o700)
+            if not _is_secure_owned_dir(candidate):
+                continue
             probe = candidate / f".probe_{os.getpid()}"
             probe.write_text("ok", encoding="utf-8")
             probe.unlink()
             return candidate
         except OSError:
             continue
-    raise RuntimeError("No writable cache directory available for Apple Vision helper binary")
+    raise RuntimeError("No writable private cache directory available for Apple Vision helper binary")
 
 
 class AppleVisionOcrBackend:
@@ -351,20 +372,27 @@ class AppleVisionOcrBackend:
             raise RuntimeError("AppleVisionOcrBackend requires macOS with clang installed")
 
         cache_dir = self._cache_dir or _resolve_cache_dir()
-        cache_dir.mkdir(parents=True, exist_ok=True)
+        cache_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         binary = cache_dir / f"apple_vision_ocr_{_source_hash()}"
-        if binary.is_file() and os.access(binary, os.X_OK):
-            self._binary_path = binary
-            return binary
+        if binary.is_file() and not binary.is_symlink() and os.access(binary, os.X_OK):
+            st = binary.lstat()
+            if not hasattr(os, "getuid") or st.st_uid == os.getuid():
+                self._binary_path = binary
+                return binary
 
-        src_fd, src_name = tempfile.mkstemp(prefix="apple_vision_", suffix=".m", dir=str(cache_dir))
-        out_fd, out_name = tempfile.mkstemp(prefix="apple_vision_bin_", dir=str(cache_dir))
-        os.close(out_fd)
-        src_path = Path(src_name)
-        tmp_bin = Path(out_name)
+        src_path: Path | None = None
+        tmp_bin: Path | None = None
+        src_fd: int | None = None
         try:
+            src_fd, src_name = tempfile.mkstemp(prefix="apple_vision_", suffix=".m", dir=str(cache_dir))
+            src_path = Path(src_name)
             with os.fdopen(src_fd, "w", encoding="utf-8") as fh:
+                src_fd = None
                 fh.write(APPLE_VISION_OBJC_SRC)
+
+            out_fd, out_name = tempfile.mkstemp(prefix="apple_vision_bin_", dir=str(cache_dir))
+            os.close(out_fd)
+            tmp_bin = Path(out_name)
 
             cmd = [
                 "clang",
@@ -390,9 +418,11 @@ class AppleVisionOcrBackend:
             self._binary_path = binary
             return binary
         finally:
-            if src_path.exists():
+            if src_fd is not None:
+                os.close(src_fd)
+            if src_path is not None and src_path.exists():
                 src_path.unlink()
-            if tmp_bin.exists():
+            if tmp_bin is not None and tmp_bin.exists():
                 tmp_bin.unlink()
 
     def ocr_pages(

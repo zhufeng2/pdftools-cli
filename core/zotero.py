@@ -138,15 +138,27 @@ def resolve_zotero_pdf(query: str, *, zotero_dir: str | Path | None = None) -> P
     if not q:
         raise ValueError("Empty Zotero query; pass an attachment key or title keyword after 'zotero:'")
 
-    matches = list_zotero_pdfs(query=q, zotero_dir=zotero_dir, inspect_pdfs=False, limit=25)
+    matches = list_zotero_pdfs(query=q, zotero_dir=zotero_dir, inspect_pdfs=False, limit=0)
     if not matches:
         raise FileNotFoundError(f"No Zotero PDF attachment matched '{q}'")
 
-    # Prefer exact key match (attachment key or parent key)
+    # Prefer exact attachment key match first, then unique parent key match
     q_up = q.upper()
-    for m in matches:
-        if m["key"].upper() == q_up or (m["parent_key"] and m["parent_key"].upper() == q_up):
-            return Path(m["pdf_path"]).resolve()
+    exact_attach = [m for m in matches if m["key"].upper() == q_up]
+    if len(exact_attach) == 1:
+        return Path(exact_attach[0]["pdf_path"]).resolve()
+
+    exact_parent = [m for m in matches if m["parent_key"] and m["parent_key"].upper() == q_up]
+    if len(exact_parent) == 1:
+        return Path(exact_parent[0]["pdf_path"]).resolve()
+    if len(exact_parent) > 1:
+        preview = "\n".join(
+            f"  - zotero:{m['key']}  {m['title']} ({Path(m['pdf_path']).name})"
+            for m in exact_parent[:8]
+        )
+        raise ValueError(
+            f"Parent key '{q}' has {len(exact_parent)} PDF attachments. Specify an exact attachment key:\n{preview}"
+        )
 
     if len(matches) == 1:
         return Path(matches[0]["pdf_path"]).resolve()

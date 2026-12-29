@@ -44,40 +44,49 @@ def extract_native_page_lines(
         rect = page.rect
         pw = max(1.0, float(rect.width))
         ph = max(1.0, float(rect.height))
-        clip = (
+        is_rotated = (page.rotation % 360) != 0
+        display_clip = (
             pymupdf.Rect(rect.x0, rect.y0, rect.x1, rect.y0 + ph * y_cap)
             if y_cap < 0.999
             else None
         )
-        raw = page.get_text("dict", clip=clip)
+        raw_clip = (display_clip * page.derotation_matrix) if (display_clip is not None and is_rotated) else display_clip
+        rot_mat = page.rotation_matrix if is_rotated else None
+        raw = page.get_text("dict", clip=raw_clip)
         boxes: list[LineBox] = []
 
         for block in raw.get("blocks", []):
             if block.get("type") != 0:
                 continue
             for line in block.get("lines", []):
-                spans = [s for s in line.get("spans", []) if str(s.get("text", "")).strip()]
-                if not spans:
+                raw_spans = [s for s in line.get("spans", []) if str(s.get("text", "")).strip()]
+                if not raw_spans:
                     continue
+                span_items: list[tuple[dict[str, Any], pymupdf.Rect]] = []
+                for sp in raw_spans:
+                    r = pymupdf.Rect(sp["bbox"])
+                    if rot_mat is not None:
+                        r = r * rot_mat
+                    span_items.append((sp, r))
                 # Split spans into separate boxes when separated by a wide horizontal gap
                 # (preserves detached right-aligned page numbers in digital PDFs).
-                groups: list[list[dict[str, Any]]] = [[spans[0]]]
-                for sp in spans[1:]:
-                    prev_x1 = float(groups[-1][-1]["bbox"][2])
-                    cur_x0 = float(sp["bbox"][0])
+                groups: list[list[tuple[dict[str, Any], pymupdf.Rect]]] = [[span_items[0]]]
+                for item in span_items[1:]:
+                    prev_x1 = float(groups[-1][-1][1].x1)
+                    cur_x0 = float(item[1].x0)
                     if (cur_x0 - prev_x1) / pw >= 0.035:
-                        groups.append([sp])
+                        groups.append([item])
                     else:
-                        groups[-1].append(sp)
+                        groups[-1].append(item)
 
                 for grp in groups:
-                    text = "".join(str(s["text"]) for s in grp).strip()
+                    text = "".join(str(sp["text"]) for sp, _ in grp).strip()
                     if not text:
                         continue
-                    x0 = min(float(s["bbox"][0]) for s in grp)
-                    y0 = min(float(s["bbox"][1]) for s in grp)
-                    x1 = max(float(s["bbox"][2]) for s in grp)
-                    y1 = max(float(s["bbox"][3]) for s in grp)
+                    x0 = min(float(r.x0) for _, r in grp)
+                    y0 = min(float(r.y0) for _, r in grp)
+                    x1 = max(float(r.x1) for _, r in grp)
+                    y1 = max(float(r.y1) for _, r in grp)
                     boxes.append(
                         LineBox(
                             text=text,
@@ -132,24 +141,29 @@ def get_pages_lines(
     result: dict[int, list[LineBox]] = {}
     need_ocr: list[int] = []
 
-    if force_ocr:
-        need_ocr = unique_pages
-    else:
-        with pymupdf.open(str(pdf_path)) as doc:
+    with pymupdf.open(str(pdf_path)) as doc:
+        total = len(doc)
+        unique_pages = [p for p in unique_pages if 1 <= p <= total]
+        if not unique_pages:
+            return {}, "native"
+        if force_ocr:
+            need_ocr = list(unique_pages)
+        else:
             native = extract_native_page_lines(doc, unique_pages, y_max=y_max)
             for p in unique_pages:
                 boxes = native.get(p, [])
+                result[p] = boxes
                 char_count = sum(len(b.text.strip()) for b in boxes)
-                if char_count >= 15:
-                    result[p] = boxes
-                else:
+                if char_count < 15:
                     need_ocr.append(p)
 
     source = "native"
     if need_ocr and ocr_backend is not None:
         ocr_res = ocr_backend.ocr_pages(pdf_path, need_ocr, fast=fast, y_max=y_max)
         for p in need_ocr:
-            result[p] = ocr_res.get(p, [])
+            ocr_boxes = ocr_res.get(p, [])
+            if ocr_boxes or not result.get(p):
+                result[p] = ocr_boxes
         source = ocr_backend.name
     elif need_ocr:
         for p in need_ocr:
@@ -391,6 +405,8 @@ def write_bookmarks_and_labels(
     save_mode = "explicit_output"
     tmp_path: Path | None = None
     try:
+        need_atomic_fallback = False
+        orig_size = src.stat().st_size if in_place else None
         with pymupdf.open(str(src)) as doc:
             total_pages = len(doc)
             toc_rows: list[list[Any]] = []
@@ -415,10 +431,10 @@ def write_bookmarks_and_labels(
                         doc.saveIncr()
                         save_mode = "incremental"
                         saved_incr = True
-                    except RuntimeError:
+                    except (RuntimeError, OSError):
                         saved_incr = False
-
-                if not saved_incr:
+                        need_atomic_fallback = True
+                else:
                     fd, tmp_name = tempfile.mkstemp(
                         prefix=f".{src.stem}_",
                         suffix=".pdf.tmp",
@@ -426,7 +442,7 @@ def write_bookmarks_and_labels(
                     )
                     os.close(fd)
                     tmp_path = Path(tmp_name)
-                    doc.save(str(tmp_path), garbage=3, deflate=True)
+                    doc.save(str(tmp_path), garbage=3, deflate=True, encryption=pymupdf.PDF_ENCRYPT_KEEP)
                     save_mode = "atomic_replace"
             else:
                 dest.parent.mkdir(parents=True, exist_ok=True)
@@ -437,8 +453,26 @@ def write_bookmarks_and_labels(
                 )
                 os.close(fd)
                 tmp_path = Path(tmp_name)
-                doc.save(str(tmp_path), garbage=3, deflate=True)
+                doc.save(str(tmp_path), garbage=3, deflate=True, encryption=pymupdf.PDF_ENCRYPT_KEEP)
                 save_mode = "explicit_output"
+
+        if need_atomic_fallback:
+            # Close handle first so truncation works on Windows too, restoring src to exact orig_size
+            if orig_size is not None and src.exists() and src.stat().st_size > orig_size:
+                os.truncate(src, orig_size)
+            with pymupdf.open(str(src)) as doc2:
+                doc2.set_toc(toc_rows, collapse=2)
+                if labels_written:
+                    doc2.set_page_labels(_build_page_labels(offset, total_pages, roman_start_page=roman_start_page))
+                fd, tmp_name = tempfile.mkstemp(
+                    prefix=f".{src.stem}_",
+                    suffix=".pdf.tmp",
+                    dir=str(src.parent),
+                )
+                os.close(fd)
+                tmp_path = Path(tmp_name)
+                doc2.save(str(tmp_path), garbage=3, deflate=True, encryption=pymupdf.PDF_ENCRYPT_KEEP)
+                save_mode = "atomic_replace"
 
         if tmp_path is not None:
             os.replace(tmp_path, dest)
@@ -620,15 +654,32 @@ def split_pdf_by_level(
 
             filename = f"{seq:02d}_{_safe_filename(chap.title)}.pdf"
             out_path = out_dir / filename
+            if out_path.resolve() == src or (out_path.exists() and os.path.samefile(out_path, src)):
+                raise ValueError(f"Split output path '{out_path}' would overwrite source PDF '{src}'")
 
+            fd, tmp_name = tempfile.mkstemp(
+                prefix=f".{out_path.stem}_",
+                suffix=".pdf.tmp",
+                dir=str(out_dir),
+            )
+            os.close(fd)
+            tmp_chap = Path(tmp_name)
             out_doc = pymupdf.open()
+            closed = False
             try:
                 out_doc.insert_pdf(src_doc, from_page=start_p - 1, to_page=end_p - 1)
                 if sub_toc:
                     out_doc.set_toc(sub_toc)
-                out_doc.save(str(out_path), garbage=3, deflate=True)
-            finally:
+                out_doc.save(str(tmp_chap), garbage=3, deflate=True)
                 out_doc.close()
+                closed = True
+                os.replace(tmp_chap, out_path)
+            except Exception:
+                if not closed:
+                    out_doc.close()
+                if tmp_chap.exists():
+                    tmp_chap.unlink()
+                raise
 
             created.append(
                 {

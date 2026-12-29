@@ -1,6 +1,7 @@
 """OpenAI-compatible opt-in LLM backend (default: Zhipu glm-4-flash; optional paid: Qwen DashScope / OpenAI)."""
 from __future__ import annotations
 
+from bisect import bisect_right
 import json
 import random
 import re
@@ -118,7 +119,21 @@ def _extract_json_object(raw_text: str) -> dict[str, Any]:
         if isinstance(parsed, dict):
             return parsed
 
-    raise ValueError(f"Could not extract valid JSON object from LLM response: {raw_text[:200]!r}")
+    raise ValueError("Could not extract valid JSON object from LLM response")
+
+
+def _parse_strict_int(value: Any) -> int | None:
+    """Parse strictly non-boolean integer or canonical ASCII decimal string."""
+    if type(value) is int:
+        return value
+    if isinstance(value, str):
+        s = value.strip()
+        if s and s.isascii() and s.isdecimal():
+            try:
+                return int(s)
+            except ValueError:
+                return None
+    return None
 
 
 def _extract_zhipu_error_code(resp: requests.Response) -> str | None:
@@ -127,15 +142,56 @@ def _extract_zhipu_error_code(resp: requests.Response) -> str | None:
     except Exception:
         return None
     if isinstance(payload, dict):
+        raw_code: Any = None
         err = payload.get("error")
         if isinstance(err, dict) and err.get("code") is not None:
-            return str(err["code"])
-        if payload.get("code") is not None:
-            return str(payload["code"])
+            raw_code = err["code"]
+        elif payload.get("code") is not None:
+            raw_code = payload["code"]
+        if raw_code is not None:
+            code_str = str(raw_code).strip()
+            if code_str.isascii() and code_str.isdecimal() and len(code_str) <= 12:
+                return code_str
     return None
 
 
-def _is_anomaly_node(nodes: Sequence[TocNode], idx: int, total_pages: int) -> bool:
+def _valid_monotonic_indices(nodes: Sequence[TocNode], total_pages: int) -> set[int]:
+    """Compute indices of non-Roman nodes forming a longest non-decreasing valid book_page chain."""
+    seq: list[tuple[int, int]] = []
+    for idx, n in enumerate(nodes):
+        if not n.is_roman and n.book_page is not None and 1 <= n.book_page <= total_pages:
+            seq.append((idx, n.book_page))
+    if not seq:
+        return set()
+
+    tails_val: list[int] = []
+    tails_pos: list[int] = []
+    parent = [-1] * len(seq)
+    for pos, (_, val) in enumerate(seq):
+        i = bisect_right(tails_val, val)
+        if i == len(tails_val):
+            tails_val.append(val)
+            tails_pos.append(pos)
+        else:
+            tails_val[i] = val
+            tails_pos[i] = pos
+        if i > 0:
+            parent[pos] = tails_pos[i - 1]
+
+    valid: set[int] = set()
+    cur = tails_pos[-1]
+    while cur != -1:
+        valid.add(seq[cur][0])
+        cur = parent[cur]
+    return valid
+
+
+def _is_anomaly_node(
+    nodes: Sequence[TocNode],
+    idx: int,
+    total_pages: int,
+    valid_indices: set[int] | None = None,
+) -> bool:
     """Return True if node[idx] has an out-of-range or monotonicity-breaking book_page."""
     cur = nodes[idx]
     if cur.is_roman:
@@ -143,19 +199,8 @@ def _is_anomaly_node(nodes: Sequence[TocNode], idx: int, total_pages: int) -> bo
     bp = cur.book_page
     if bp is None or bp < 1 or bp > total_pages:
         return True
-    prev_bp = next(
-        (nodes[j].book_page for j in range(idx - 1, -1, -1) if not nodes[j].is_roman and nodes[j].book_page),
-        None,
-    )
-    next_bp = next(
-        (nodes[j].book_page for j in range(idx + 1, len(nodes)) if not nodes[j].is_roman and nodes[j].book_page),
-        None,
-    )
-    if prev_bp is not None and bp < prev_bp:
-        return True
-    if next_bp is not None and bp > next_bp:
-        return True
-    return False
+    valid = valid_indices if valid_indices is not None else _valid_monotonic_indices(nodes, total_pages)
+    return idx not in valid
 
 
 class GlmLlmBackend:
@@ -220,6 +265,8 @@ class GlmLlmBackend:
                 f"LLM API key for provider '{self.provider}' not configured. "
                 f"Set {env_hint} or save {cfg_hint} in ~/.pdftools-cli.json"
             )
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in api_key):
+            raise ValueError(f"Configured API key for provider '{self.provider}' contains invalid control characters")
 
         est_in = _estimate_tokens(system_prompt) + _estimate_tokens(user_content)
         if self._max_input_tokens > 0 and est_in > self._max_input_tokens:
@@ -256,6 +303,10 @@ class GlmLlmBackend:
 
         last_exc: Exception | None = None
         retries = 0
+        parse_retries = 0
+        length_bumped = False
+        usage_acc = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+        self.last_usage = {}
 
         for attempt in range(self._max_retries + 1):
             with sem:
@@ -267,18 +318,20 @@ class GlmLlmBackend:
                         timeout=self._timeout,
                     )
                 except requests.RequestException as exc:
-                    last_exc = exc
+                    last_exc = RuntimeError(
+                        f"LLM transport error ({type(exc).__name__}) for provider={self.provider}, model={model}"
+                    )
                     if attempt < self._max_retries:
                         retries += 1
                         time.sleep(min(8.0, 0.8 * (2**attempt) + random.uniform(0.0, 0.3)))
                         continue
-                    raise
+                    raise last_exc from None
 
             err_code = _extract_zhipu_error_code(resp)
             if resp.status_code in (429, 500, 502, 503, 504) or (err_code in _RETRYABLE_ZHIPU_CODES):
                 last_exc = RuntimeError(
-                    f"GLM API rate/server limit (status={resp.status_code}, code={err_code}, model={model}): "
-                    f"{resp.text[:240]}"
+                    f"LLM API rate/server limit (provider={self.provider}, status={resp.status_code}, "
+                    f"code={err_code}, model={model})"
                 )
                 if attempt < self._max_retries:
                     retries += 1
@@ -288,33 +341,44 @@ class GlmLlmBackend:
 
             if resp.status_code >= 400:
                 raise RuntimeError(
-                    f"GLM API request error (status={resp.status_code}, code={err_code}, model={model}): "
-                    f"{resp.text[:300]}"
+                    f"LLM API request error (provider={self.provider}, status={resp.status_code}, "
+                    f"code={err_code}, model={model})"
                 )
 
             body = resp.json()
+            raw_usage = body.get("usage") or {}
+            if isinstance(raw_usage, dict) and raw_usage:
+                usage_acc["prompt_tokens"] += int(raw_usage.get("prompt_tokens", 0) or 0)
+                usage_acc["completion_tokens"] += int(raw_usage.get("completion_tokens", 0) or 0)
+                usage_acc["total_tokens"] += int(raw_usage.get("total_tokens", 0) or 0)
+                self.last_usage = dict(usage_acc)
+            self.last_model_used = model
+            self.last_retry_count = retries
+
             choices = body.get("choices") or []
             if not choices:
-                raise RuntimeError(f"GLM API returned no choices (model={model}): {body}")
-            msg = choices[0].get("message") or {}
+                raise RuntimeError(f"LLM API returned no choices (provider={self.provider}, model={model})")
+            choice0 = choices[0]
+            finish_reason = str(choice0.get("finish_reason") or "").strip().lower()
+            msg = choice0.get("message") or {}
             content = str(msg.get("content") or "").strip()
             try:
                 parsed = _extract_json_object(content)
-                self.last_model_used = model
-                self.last_retry_count = retries
-                raw_usage = body.get("usage") or {}
-                if isinstance(raw_usage, dict):
-                    self.last_usage = {
-                        "prompt_tokens": int(raw_usage.get("prompt_tokens", 0) or 0),
-                        "completion_tokens": int(raw_usage.get("completion_tokens", 0) or 0),
-                        "total_tokens": int(raw_usage.get("total_tokens", 0) or 0),
-                    }
-                else:
-                    self.last_usage = {}
                 return parsed
             except (ValueError, json.JSONDecodeError) as exc:
+                if finish_reason == "length":
+                    cur_cap = int(payload.get("max_tokens", max_tokens))
+                    if not length_bumped and cur_cap < 8192 and attempt < self._max_retries:
+                        length_bumped = True
+                        payload["max_tokens"] = 8192
+                        retries += 1
+                        continue
+                    raise ValueError(
+                        f"LLM output truncated at max_tokens={cur_cap} (finish_reason=length, model={model})"
+                    ) from None
                 last_exc = exc
-                if attempt < self._max_retries:
+                if parse_retries < 1 and attempt < self._max_retries:
+                    parse_retries += 1
                     retries += 1
                     time.sleep(0.5)
                     continue
@@ -337,6 +401,8 @@ class GlmLlmBackend:
                 model=self.model,
                 max_tokens=max_tokens,
             )
+        except TokenBudgetExceededError:
+            raise
         except Exception:
             if self.fallback_model and self.fallback_model != self.model:
                 return self._call_chat_json(
@@ -437,6 +503,7 @@ class GlmLlmBackend:
         parsed = self._call_with_optional_fallback(
             system_prompt=_REFINE_SYSTEM_PROMPT,
             user_content=user_content,
+            max_tokens=8192,
         )
         return self._decode_refined_payload(parsed)
 
@@ -459,6 +526,7 @@ class GlmLlmBackend:
         parsed = self._call_with_optional_fallback(
             system_prompt=_REFINE_SYSTEM_PROMPT,
             user_content=user_content,
+            max_tokens=8192,
         )
         return self._decode_refined_payload(parsed)
 
@@ -499,16 +567,11 @@ class GlmLlmBackend:
             for row in parsed["p"]:
                 if not isinstance(row, list) or len(row) < 4:
                     continue
-                try:
-                    rid = int(row[0])
-                except (TypeError, ValueError):
+                rid = _parse_strict_int(row[0])
+                if rid is None or not (0 <= rid < len(nodes)):
                     continue
-                if not (0 <= rid < len(nodes)):
-                    continue
-                try:
-                    rlvl: int | None = max(1, min(6, int(row[1])))
-                except (TypeError, ValueError):
-                    rlvl = None
+                raw_lvl = _parse_strict_int(row[1])
+                rlvl: int | None = max(1, min(6, raw_lvl)) if raw_lvl is not None else None
                 patch_by_id[rid] = (rlvl, row[2], str(row[3]).strip())
         elif isinstance(parsed.get("entries"), list):
             raw_entries = parsed["entries"]
@@ -517,22 +580,18 @@ class GlmLlmBackend:
             for item in raw_entries:
                 if not isinstance(item, dict):
                     continue
-                raw_id = item.get("id")
-                try:
-                    rid = int(raw_id)  # type: ignore[arg-type]
-                except (TypeError, ValueError):
+                rid = _parse_strict_int(item.get("id"))
+                if rid is None or not (0 <= rid < len(nodes)):
                     continue
-                if not (0 <= rid < len(nodes)):
-                    continue
-                try:
-                    rlvl = max(1, min(6, int(item.get("level", nodes[rid].level))))
-                except (TypeError, ValueError):
-                    rlvl = None
+                raw_lvl = _parse_strict_int(item.get("level", nodes[rid].level))
+                rlvl = max(1, min(6, raw_lvl)) if raw_lvl is not None else None
                 patch_by_id[rid] = (rlvl, item.get("book_page"), str(item.get("title", "")).strip())
         else:
             return list(nodes)
 
+        valid_indices = _valid_monotonic_indices(nodes, total_pages)
         polished: list[TocNode] = []
+        last_valid_bp: int | None = None
         for idx, orig in enumerate(nodes):
             upd = patch_by_id.get(idx)
             if upd is None:
@@ -549,6 +608,8 @@ class GlmLlmBackend:
                         source_page=orig.source_page,
                     )
                 )
+                if idx in valid_indices and orig.book_page is not None:
+                    last_valid_bp = orig.book_page
                 continue
 
             new_lvl, cand_bp, cand_title = upd
@@ -557,20 +618,34 @@ class GlmLlmBackend:
 
             # Page-number anti-tamper lock: keep original book_page unless original was anomalous
             new_bp = orig.book_page
-            if _is_anomaly_node(nodes, idx, total_pages):
-                if isinstance(cand_bp, int) and 1 <= cand_bp <= total_pages:
-                    new_bp = cand_bp
-                elif isinstance(cand_bp, str) and cand_bp.strip().isdigit():
-                    iv = int(cand_bp.strip())
-                    if 1 <= iv <= total_pages:
-                        new_bp = iv
+            if _is_anomaly_node(nodes, idx, total_pages, valid_indices):
+                cand_val = _parse_strict_int(cand_bp)
+                if cand_val is not None and 1 <= cand_val <= total_pages:
+                    next_valid_bp = next(
+                        (
+                            nodes[j].book_page
+                            for j in range(idx + 1, len(nodes))
+                            if j in valid_indices and nodes[j].book_page is not None
+                        ),
+                        None,
+                    )
+                    lo = last_valid_bp if last_valid_bp is not None else 1
+                    hi = next_valid_bp if next_valid_bp is not None else total_pages
+                    if lo <= cand_val <= hi:
+                        new_bp = cand_val
+                        last_valid_bp = cand_val
+            elif idx in valid_indices and orig.book_page is not None:
+                last_valid_bp = orig.book_page
+
+            page_unchanged = new_bp == orig.book_page
 
             polished.append(
                 TocNode(
                     level=final_level,
                     title=final_title,
                     book_page=new_bp,
-                    pdf_page=orig.pdf_page if new_bp == orig.book_page else 0,
+                    pdf_page=orig.pdf_page if page_unchanged else 0,
+                    pdf_end=orig.pdf_end if page_unchanged else 0,
                     is_absolute=orig.is_absolute,
                     is_roman=orig.is_roman,
                     roman_label=orig.roman_label,

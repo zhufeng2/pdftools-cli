@@ -324,7 +324,7 @@ def main(argv: Sequence[str] | None = None, *, service: PdfTocService | None = N
 
     try:
         if args.command == "auto":
-            toc_range = _parse_page_range(args.toc_pages) if args.toc_pages else None
+            toc_range = _parse_page_range(args.toc_pages) if args.toc_pages is not None else None
             edit_cb = _open_in_editor if args.edit else None
             confirm_cb = (lambda *_: True) if args.yes else (None if args.json else _confirm_over_budget)
             data = svc.auto(

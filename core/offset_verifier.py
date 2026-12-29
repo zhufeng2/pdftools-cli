@@ -7,6 +7,8 @@ from collections import Counter
 from pathlib import Path
 from typing import Any, Sequence
 
+import pymupdf
+
 from core.backends.base import OcrBackend
 from core.models import LineBox, OffsetResult, TocNode, VerifyReport
 from core.pdf_engine import get_pages_lines
@@ -225,8 +227,15 @@ def auto_detect_offset(
     if 0 not in top_candidates:
         top_candidates.append(0)
 
-    # Phase 2: Targeted full-book consensus verification across ALL anchors
-    # Query only exact target pages p = book_page + delta (plus +-1 for the top candidate if needed)
+    # Finalize jitter candidates (+-1 around top candidate) BEFORE building full target page set
+    if top_candidates and spread_anchors:
+        lead = top_candidates[0]
+        for jitter in (-1, 1):
+            cand_delta = lead + jitter
+            if cand_delta not in top_candidates:
+                top_candidates.append(cand_delta)
+
+    # Phase 2: Targeted full-book consensus verification across ALL anchors and ALL candidates
     target_pages: set[int] = set()
     for delta in top_candidates:
         for anchor in all_anchors:
@@ -234,18 +243,6 @@ def auto_detect_offset(
             p = anchor.book_page + delta
             if toc_end < p <= total_pages:
                 target_pages.add(p)
-
-    # Also probe +-1 around the top candidate on the first 2 spread anchors in case of 1-page drift
-    if top_candidates and spread_anchors:
-        lead = top_candidates[0]
-        for anchor in spread_anchors[:2]:
-            assert anchor.book_page is not None
-            for jitter in (-1, 1):
-                p = anchor.book_page + lead + jitter
-                if toc_end < p <= total_pages:
-                    target_pages.add(p)
-                    if (lead + jitter) not in top_candidates:
-                        top_candidates.append(lead + jitter)
 
     _ensure_pages(sorted(target_pages))
 
@@ -319,6 +316,7 @@ def resolve_roman_pages(
     toc_start: int,
     toc_end: int | None = None,
     body_offset: int,
+    total_pages: int | None = None,
     roman_anchors: dict[int, int] | None = None,
     ocr_backend: OcrBackend | None = None,
     cached_boxes: dict[int, list[LineBox]] | None = None,
@@ -326,11 +324,21 @@ def resolve_roman_pages(
     """Resolve physical PDF pages for Roman front-matter nodes and return inferred Roman page 'i' start (1-based)."""
     roman_nodes = [n for n in nodes if n.is_roman and not n.is_absolute]
 
-    # Infer Roman offset from TOC pages' own Roman page numbers (e.g. Goodman p7 = 'vi'(6) -> offset = 1)
+    if total_pages is None:
+        with pymupdf.open(str(pdf_path)) as doc:
+            doc_total = max(1, len(doc))
+    else:
+        doc_total = max(1, int(total_pages))
+
+    front_limit = max(1, min(doc_total, body_offset if body_offset > 0 else doc_total))
+
+    # Infer Roman offset from TOC pages' own valid front-matter Roman page numbers (e.g. Goodman p7 = 'vi'(6) -> offset = 1)
     roman_deltas: Counter[int] = Counter()
     for pdf_p, rom_val in (roman_anchors or {}).items():
+        if not (1 <= pdf_p <= front_limit and 1 <= rom_val <= min(80, front_limit)):
+            continue
         delta = pdf_p - rom_val
-        if 0 <= delta < body_offset:
+        if 0 <= delta < front_limit:
             roman_deltas[delta] += 1
 
     inferred_roman_offset: int | None = roman_deltas.most_common(1)[0][0] if roman_deltas else None
@@ -339,7 +347,6 @@ def resolve_roman_pages(
         return (inferred_roman_offset + 1) if inferred_roman_offset is not None else None
 
     eff_toc_end = toc_end if toc_end is not None else toc_start
-    front_limit = max(1, body_offset)
     # Search all non-TOC front-matter pages (both before TOC like Preface and after TOC like Glossary)
     front_pages = [p for p in range(1, front_limit + 1) if not (toc_start <= p <= eff_toc_end)]
     page_cache: dict[int, list[LineBox]] = dict(cached_boxes or {})
@@ -354,18 +361,41 @@ def resolve_roman_pages(
         )
         page_cache.update(fetched)
 
+    last_assigned_p = 0
+    last_roman_val = 0
+
     for node in roman_nodes:
-        # First verify exact inferred Roman offset candidate if available
+        if node.book_page is not None and last_assigned_p > 0 and last_roman_val > 0:
+            if node.book_page > last_roman_val:
+                min_allowed_p = min(front_limit, last_assigned_p + 1)
+                max_allowed_p = front_limit
+            elif node.book_page == last_roman_val:
+                min_allowed_p = last_assigned_p
+                max_allowed_p = front_limit
+            else:
+                min_allowed_p = 1
+                max_allowed_p = last_assigned_p
+        else:
+            min_allowed_p = 1
+            max_allowed_p = front_limit
+        eligible_pages = [p for p in front_pages if min_allowed_p <= p <= max_allowed_p]
+
+        # First verify exact inferred Roman offset candidate if available and monotonic
         if inferred_roman_offset is not None and node.book_page is not None:
             cand_p = node.book_page + inferred_roman_offset
-            if cand_p in front_pages and heading_match_score(node.title, page_cache.get(cand_p, [])) >= 0.55:
+            if (
+                cand_p in eligible_pages
+                and heading_match_score(node.title, page_cache.get(cand_p, [])) >= 0.55
+            ):
                 node.pdf_page = cand_p
                 node.is_absolute = True
+                last_assigned_p = cand_p
+                last_roman_val = node.book_page
                 continue
 
         best_p = None
         best_s = 0.0
-        for p in front_pages:
+        for p in eligible_pages:
             s = heading_match_score(node.title, page_cache.get(p, []))
             if s > best_s:
                 best_s = s
@@ -374,18 +404,29 @@ def resolve_roman_pages(
         if best_p is not None and best_s >= 0.55:
             node.pdf_page = best_p
             node.is_absolute = True
-            if node.book_page is not None and inferred_roman_offset is None:
-                delta = best_p - node.book_page
-                if 0 <= delta < max(1, body_offset):
-                    inferred_roman_offset = delta
+            last_assigned_p = best_p
+            if node.book_page is not None:
+                last_roman_val = node.book_page
+                if inferred_roman_offset is None:
+                    delta = best_p - node.book_page
+                    if 0 <= delta < front_limit:
+                        inferred_roman_offset = delta
         elif inferred_roman_offset is not None and node.book_page is not None:
             cand_p = node.book_page + inferred_roman_offset
-            if 1 <= cand_p <= max(1, body_offset):
-                node.pdf_page = cand_p
-                node.is_absolute = True
-        elif node.book_page is not None:
-            node.pdf_page = max(1, min(front_limit, node.book_page))
+            if min_allowed_p <= cand_p <= max_allowed_p:
+                assigned_p = cand_p
+            else:
+                assigned_p = max(min_allowed_p, min(max_allowed_p, node.book_page))
+            node.pdf_page = max(1, min(doc_total, assigned_p))
             node.is_absolute = True
+            last_assigned_p = node.pdf_page
+            last_roman_val = node.book_page
+        elif node.book_page is not None:
+            assigned_p = max(min_allowed_p, min(max_allowed_p, node.book_page))
+            node.pdf_page = max(1, min(doc_total, assigned_p))
+            node.is_absolute = True
+            last_assigned_p = node.pdf_page
+            last_roman_val = node.book_page
 
     return (inferred_roman_offset + 1) if inferred_roman_offset is not None else None
 

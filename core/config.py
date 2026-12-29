@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import stat
 import tempfile
 from pathlib import Path
 from typing import Any
@@ -11,10 +12,24 @@ CONFIG_PATH = Path.home() / ".pdftools-cli.json"
 
 
 def load_config(path: Path | None = None) -> dict[str, Any]:
-    """Load JSON configuration. Returns empty dict only if the config file does not exist."""
+    """Load JSON configuration, enforcing owner-only 0600 permissions on POSIX without following symlinks."""
     target = path or CONFIG_PATH
     try:
-        raw = target.read_text(encoding="utf-8")
+        if os.name == "posix":
+            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(str(target), flags)
+            try:
+                st = os.fstat(fd)
+                if stat.S_IMODE(st.st_mode) != 0o600:
+                    os.fchmod(fd, 0o600)
+                with os.fdopen(fd, "r", encoding="utf-8") as fh:
+                    fd = -1
+                    raw = fh.read()
+            finally:
+                if fd >= 0:
+                    os.close(fd)
+        else:
+            raw = target.read_text(encoding="utf-8")
     except FileNotFoundError:
         return {}
     data = json.loads(raw)
@@ -79,11 +94,15 @@ def get_default_llm_mode(default: str = "off", config_path: Path | None = None) 
 def get_max_llm_tokens(default: int = 6000, config_path: Path | None = None) -> int:
     """Return soft input-token confirmation threshold (0 disables prompt)."""
     env_val = os.environ.get("PDFTOOLS_MAX_LLM_TOKENS", "").strip()
-    if env_val.isdigit():
+    if env_val:
+        if not env_val.isdecimal():
+            raise ValueError(f"Invalid PDFTOOLS_MAX_LLM_TOKENS: {env_val!r}")
         return int(env_val)
     cfg = load_config(config_path)
-    val = cfg.get("max_llm_tokens")
-    if isinstance(val, int) and val >= 0:
+    if "max_llm_tokens" in cfg and cfg["max_llm_tokens"] is not None:
+        val = cfg["max_llm_tokens"]
+        if type(val) is not int or val < 0:
+            raise ValueError(f"Invalid max_llm_tokens in config: expected non-negative int, got {val!r}")
         return val
     return default
 
@@ -123,12 +142,19 @@ def infer_llm_provider(
     val = cfg.get("llm_provider")
     if isinstance(val, str) and val.strip():
         return val.strip().lower()
+    # Auto-pick the first provider that actually has a configured key (e.g. user ran `config set-key qwen`)
+    for cand in ("glm", "qwen", "openai"):
+        if get_provider_api_key(cand, config_path=config_path):
+            return cand
     return "glm"
 
 
 def get_provider_api_key(provider: str = "glm", config_path: Path | None = None) -> str | None:
     """Return API key for the requested provider strictly from local env vars or ~/.pdftools-cli.json."""
-    preset = PROVIDER_PRESETS.get(provider.lower(), PROVIDER_PRESETS["openai"])
+    prov_key = provider.strip().lower()
+    if prov_key not in PROVIDER_PRESETS:
+        raise ValueError(f"Unknown LLM provider {provider!r}; choose from {', '.join(sorted(PROVIDER_PRESETS))}")
+    preset = PROVIDER_PRESETS[prov_key]
     for env_name in preset["env_keys"]:
         env_key = os.environ.get(env_name, "").strip()
         if env_key:

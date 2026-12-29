@@ -11,7 +11,7 @@ INDENT = "  "
 
 _ROMAN_RE = re.compile(
     r"^(?=[ivxlcdm]+$)m{0,4}(cm|cd|d?c{0,3})(xc|xl|l?x{0,3})(ix|iv|v?i{0,3})$",
-    re.IGNORECASE,
+    re.IGNORECASE | re.ASCII,
 )
 _ROMAN_VAL = {"i": 1, "v": 5, "x": 10, "l": 50, "c": 100, "d": 500, "m": 1000}
 
@@ -92,7 +92,7 @@ def _is_isolated_page_num(text: str) -> bool:
     t = text.strip()
     if re.fullmatch(r"\d{1,4}", t):
         return True
-    if parse_roman(t) is not None and len(t) <= 6:
+    if parse_roman(t) is not None and len(t) <= 8:
         return True
     return False
 
@@ -177,7 +177,7 @@ def _ends_with_page_token(text: str) -> bool:
         return False
     if re.search(r"(?:^|[\s.．·•・…⋯_＿—–\-])\d{1,4}$", t):
         return True
-    m = re.search(r"(?:^|[\s.．·•・…⋯_＿—–\-])([ivxlcdm]{1,6})$", t, re.IGNORECASE)
+    m = re.search(r"(?:^|[\s.．·•・…⋯_＿—–\-])([ivxlcdm]{1,8})$", t, re.IGNORECASE)
     return bool(m and parse_roman(m.group(1)) is not None)
 
 
@@ -318,10 +318,20 @@ def _assemble_visual_lines(
     return visual_lines
 
 
-def _clean_title(title: str) -> str:
+_STANDALONE_DOTTED_ID_RE = re.compile(r"^\d{1,3}(?:\.\d{1,3})+$")
+_STANDALONE_STRUCTURAL_ID_RE = re.compile(
+    r"^(?:Part|Volume|Book|Chapter|Section|Unit|Appendix)\s+\d{1,4}$",
+    re.IGNORECASE,
+)
+
+
+def _clean_title(title: str, *, preserve_word_hyphen: bool = False) -> str:
     t = _DOT_LEADER_RE.sub(" ", title)
     # Remove stray trailing dots/spaces/dashes left from dot leaders
-    t = re.sub(r"[\s.．·•・…⋯_＿—–\-]+$", "", t)
+    if preserve_word_hyphen and re.search(r"[A-Za-z]-$", t):
+        t = re.sub(r"[\s.．·•・…⋯_＿—–]+$", "", t)
+    else:
+        t = re.sub(r"[\s.．·•・…⋯_＿—–\-]+$", "", t)
     t = re.sub(r"\s{2,}", " ", t).strip()
     # Fix common OCR confusions on leading chapter numbers ("I1 Holography" -> "11 Holography")
     t = re.sub(r"^[Il](\d)\s+(?=[A-Z\u4e00-\u9fff])", r"1\1 ", t)
@@ -339,29 +349,44 @@ def _extract_trailing_page(
     detached_gap = vline.last_gap >= 0.035 * col_width
     near_right_margin = rel_right >= 0.74
     has_multi_space_num = bool(re.search(r"\s{2,}\d{1,4}\s*$", raw))
-    has_multi_space_rom = bool(re.search(r"\s{2,}[ivxlcdm]{1,6}\s*$", raw, re.IGNORECASE))
+    has_multi_space_rom = bool(re.search(r"\s{2,}[ivxlcdm]{1,8}\s*$", raw, re.IGNORECASE))
 
     # Collapse dot leaders before matching trailing page token
     normalized = _DOT_LEADER_RE.sub("  ", raw).strip()
 
-    # 1. Explicit absolute page marker "@12"
+    # 1. Explicit absolute page marker "@12" (must be >= 1)
     m_abs = re.match(r"^(.*?)\s+@(\d{1,5})\s*$", normalized)
     if m_abs:
-        title = _clean_title(m_abs.group(1))
-        return title, int(m_abs.group(2)), True, False, ""
+        abs_page = int(m_abs.group(2))
+        if abs_page >= 1:
+            title = _clean_title(m_abs.group(1))
+            return title, abs_page, True, False, ""
+        return _clean_title(raw), None, False, False, ""
 
     # 2. Trailing Arabic page number (flush-right, dot-leader, detached box gap, or ragged-right >=2 spaces)
-    m_num = re.match(r"^(.*?)(?:[\s.．·•・…⋯_＿—–\-]+|(?<=[\u4e00-\u9fff]))(\d{1,4})\s*$", normalized)
+    has_explicit_sep = has_leader or detached_gap or has_multi_space_num
+    is_standalone_id = (
+        not has_explicit_sep
+        and (
+            bool(_STANDALONE_DOTTED_ID_RE.fullmatch(normalized))
+            or bool(_STANDALONE_STRUCTURAL_ID_RE.fullmatch(normalized))
+        )
+    )
+    m_num = (
+        None
+        if is_standalone_id
+        else re.match(r"^(.*?)(?:[\s.．·•・…⋯_＿—–\-]+|(?<=[\u4e00-\u9fff]))(\d{1,4})\s*$", normalized)
+    )
     if m_num:
         cand_title = _clean_title(m_num.group(1))
         page_num = int(m_num.group(2))
-        if page_num >= 1 and (has_leader or detached_gap or near_right_margin or has_multi_space_num):
+        if page_num >= 1 and (has_explicit_sep or near_right_margin):
             # Guard against standalone years like "2020" when there is no leader/gap
-            if not (1900 <= page_num <= 2099 and not has_leader and not detached_gap and not has_multi_space_num):
+            if not (1900 <= page_num <= 2099 and not has_explicit_sep):
                 return cand_title, page_num, False, False, ""
 
-    # 3. Trailing Roman numeral page (e.g. "Preface .... iv" or "Acknowledgments   xvii")
-    m_rom = re.match(r"^(.*?)\s+([ivxlcdm]{1,6})\s*$", normalized, re.IGNORECASE)
+    # 3. Trailing Roman numeral page (e.g. "Preface .... iv" or "Acknowledgments   lxxviii")
+    m_rom = re.match(r"^(.*?)\s+([ivxlcdm]{1,8})\s*$", normalized, re.IGNORECASE)
     if m_rom and (has_leader or detached_gap or rel_right >= 0.78 or has_multi_space_rom):
         cand_title = _clean_title(m_rom.group(1))
         rom_tok = m_rom.group(2)
@@ -404,8 +429,9 @@ def build_compact_toc_lines(pages_boxes: dict[int, list[LineBox]]) -> list[str]:
 def _join_wrapped_text(chunks: Sequence[str]) -> str:
     """Join wrapped title segments with language-appropriate spacing (CJK vs Latin)."""
     out = ""
-    for chunk in chunks:
-        part = _clean_title(chunk)
+    last_idx = len(chunks) - 1
+    for idx, chunk in enumerate(chunks):
+        part = _clean_title(chunk, preserve_word_hyphen=(idx < last_idx))
         if not part:
             continue
         if not out:
@@ -417,7 +443,7 @@ def _join_wrapped_text(chunks: Sequence[str]) -> str:
             out = out + part
         else:
             out = f"{out} {part}"
-    return re.sub(r"\s{2,}", " ", out).strip()
+    return _clean_title(out)
 
 
 def _starts_new_heading(text: str) -> bool:
@@ -470,9 +496,9 @@ def detect_prefix_level(title: str, *, has_parts: bool = False) -> int | None:
     if re.match(r"^[一二三四五六七八九十]+[、．.]", t):
         return 3 if has_parts else 2
     if re.match(r"^[（(][一二三四五六七八九十]+[）)]", t):
-        return 3
+        return 4 if has_parts else 3
     if re.match(r"^[（(]\d+[）)]|^\d+[）)]", t):
-        return 4
+        return 5 if has_parts else 4
 
     # English structural keywords
     if re.match(r"^(?:Part|Volume|Book)\b", t, re.IGNORECASE):
@@ -546,7 +572,9 @@ _CN_DIGIT_MAP = {"零": 0, "一": 1, "二": 2, "三": 3, "四": 4, "五": 5, "�
 
 def _parse_cn_or_arabic_int(token: str) -> int | None:
     s = token.strip()
-    if s.isdigit():
+    if s.isdecimal():
+        if len(s) > 4:
+            return None
         return int(s)
     if s == "十":
         return 10
@@ -662,11 +690,15 @@ def parse_toc_boxes(pages_boxes: dict[int, list[LineBox]]) -> list[TocNode]:
 
                 # Recover preceding numbered headings whose right-margin page digit (commonly thin '1')
                 # was missed by OCR (e.g. "第1章 ...", "1.1 引言" before "1.2 ... 3", or "1 Intro" before "1.1 ... 1").
-                if orphan_headings and not is_roman and book_page is not None:
+                if orphan_headings and not is_roman and not is_abs and book_page is not None:
                     cur_key = _extract_section_chain_key(merged_title)
                     if cur_key is not None:
                         prev_bp = next(
-                            (e.book_page for e in reversed(raw_entries) if not e.is_roman and e.book_page),
+                            (
+                                e.book_page
+                                for e in reversed(raw_entries)
+                                if not e.is_roman and not e.is_absolute and e.book_page
+                            ),
                             0,
                         )
                         prev_key: tuple[int, ...] | None = None
@@ -741,7 +773,7 @@ def parse_toc_boxes(pages_boxes: dict[int, list[LineBox]]) -> list[TocNode]:
                 level=max(1, min(6, lvl)),
                 title=e.title,
                 book_page=e.book_page,
-                pdf_page=e.book_page if (e.is_absolute and e.book_page is not None) else 0,
+                pdf_page=e.book_page if (e.is_absolute and e.book_page is not None and e.book_page >= 1) else 0,
                 is_absolute=e.is_absolute,
                 is_roman=e.is_roman,
                 roman_label=e.roman_label,
@@ -850,11 +882,13 @@ def parse_toc_text(toc_text: str) -> list[TocNode]:
         normalized = _DOT_LEADER_RE.sub(" ", text).strip()
         m_abs = re.match(r"^(.*?)\s+@(\d{1,5})\s*$", normalized)
         m_num = re.match(r"^(.*?)\s+(\d{1,5})\s*$", normalized)
-        m_rom = re.match(r"^(.*?)\s+([ivxlcdm]{1,6})\s*$", normalized, re.IGNORECASE)
+        m_rom = re.match(r"^(.*?)\s+([ivxlcdm]{1,8})\s*$", normalized, re.IGNORECASE)
 
         if m_abs:
             title = _clean_title(m_abs.group(1))
             page_val = int(m_abs.group(2))
+            if page_val < 1:
+                continue
             is_abs, is_roman, roman_label = True, False, ""
         elif m_num:
             title = _clean_title(m_num.group(1))

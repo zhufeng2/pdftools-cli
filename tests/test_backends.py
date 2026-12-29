@@ -387,3 +387,108 @@ def test_windows_winrt_fixes_rgba_white_bg_crop_ratio_loop_error_and_partial_bin
                 err_backend._ocr_in_process("winrt", [])
 
     asyncio.run(_check_propagation())
+
+
+def test_windows_winrt_in_process_uses_exclusive_engine_pool(monkeypatch: pytest.MonkeyPatch) -> None:
+    import asyncio
+    from types import SimpleNamespace
+
+    # Simulate Windows.Media.Ocr.OcrEngine raising WinError -2147467260 if two recognize_async run on the same instance
+    class _SingleOpEngine:
+        def __init__(self) -> None:
+            self.busy = False
+
+        async def recognize_async(self, sbmp: Any) -> Any:
+            del sbmp
+            if self.busy:
+                raise OSError("[WinError -2147467260] Another RecognizeAsync operation is already running!")
+            self.busy = True
+            try:
+                await asyncio.sleep(0.01)
+                return SimpleNamespace(
+                    lines=[
+                        SimpleNamespace(
+                            text="Chapter 1",
+                            words=[
+                                SimpleNamespace(
+                                    text="Chapter",
+                                    bounding_rect=SimpleNamespace(x=10, y=10, width=50, height=12),
+                                ),
+                                SimpleNamespace(
+                                    text="1",
+                                    bounding_rect=SimpleNamespace(x=64, y=10, width=10, height=12),
+                                ),
+                            ],
+                        )
+                    ]
+                )
+            finally:
+                self.busy = False
+
+    class _FakeWriter:
+        def write_bytes(self, data: bytes) -> None:
+            self._data = data
+
+        def detach_buffer(self) -> bytes:
+            return self._data
+
+    class _FakeBmp:
+        @staticmethod
+        def create_copy_from_buffer(buf: Any, fmt: Any, w: int, h: int, alpha: Any) -> Any:
+            return (buf, fmt, w, h, alpha)
+
+        @staticmethod
+        def convert(sbmp: Any, fmt: Any) -> Any:
+            return (sbmp, fmt)
+
+    fmt_enum = SimpleNamespace(RGBA8="rgba", BGRA8="bgra")
+    alpha_enum = SimpleNamespace(STRAIGHT="straight")
+
+    created_engines: list[_SingleOpEngine] = []
+    backend = WindowsWinRtOcrBackend()
+    monkeypatch.setattr(backend, "_load_winrt_modules", lambda _: (None, None, (_FakeBmp, fmt_enum, alpha_enum), _FakeWriter))
+    monkeypatch.setattr(backend, "_create_winrt_engine", lambda *_: (created_engines.append(_SingleOpEngine()) or created_engines[-1]))
+
+    # 6 pages dispatched concurrently across pool of 4 independent engines must succeed with 0 WinError
+    rendered = [(p, b"\xff" * 16, 2, 2, 1.0) for p in range(1, 7)]
+    res = backend._ocr_in_process("winrt", rendered)
+    assert len(created_engines) == 4
+    assert sorted(res.keys()) == [1, 2, 3, 4, 5, 6]
+    assert all(res[p][0].text == "Chapter 1" for p in range(1, 7))
+
+
+def test_llm_refine_truncation_fails_fast_records_usage_and_qwen_auto_inferred(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from core.config import infer_llm_provider
+
+    # 1. When only Qwen key is set, infer_llm_provider auto-selects qwen instead of unset glm
+    monkeypatch.setenv("DASHSCOPE_API_KEY", "sk-qwen-only")
+    assert infer_llm_provider() == "qwen"
+
+    # 2. Truncated refine response (finish_reason=length at max_tokens=8192) must fail fast (1 call, 0 blind retries)
+    #    and still preserve non-zero usage telemetry.
+    calls: list[int] = []
+
+    class _TruncatedResp:
+        status_code = 200
+        text = ""
+
+        def json(self) -> dict[str, Any]:
+            return {
+                "choices": [{"finish_reason": "length", "message": {"content": '{"e":[[1,"Ch 1",1]'}}],
+                "usage": {"prompt_tokens": 3500, "completion_tokens": 8192, "total_tokens": 11692},
+            }
+
+    def _fake_post(url: str, headers: dict, json: dict, timeout: tuple[float, float]):  # noqa: A002
+        del url, headers, timeout
+        calls.append(int(json["max_tokens"]))
+        return _TruncatedResp()
+
+    monkeypatch.setattr("requests.post", _fake_post)
+    backend = GlmLlmBackend(api_key="sk-test", model="qwen3.8-flash", max_retries=3)
+    with pytest.raises(ValueError, match="truncated"):
+        backend.refine_compact_lines(["0|Chapter 1 1"], total_pages=597)
+
+    assert calls == [8192]
+    assert backend.last_usage["total_tokens"] == 11692
