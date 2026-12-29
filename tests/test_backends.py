@@ -287,6 +287,7 @@ def test_rapidocr_json_data_to_line_boxes_and_roi_mapping() -> None:
 def test_registry_windows_and_linux_route_to_rapidocr(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("core.backends.registry.sys.platform", "win32")
     monkeypatch.setattr(RapidOcrBackend, "is_available", lambda self: True)
+    monkeypatch.setattr(RapidOcrBackend, "_resolve_exe", lambda self: None)
 
     assert get_default_ocr_backend().name == "rapidocr"
     assert get_default_ocr_backend(preferred="rapidocr").name == "rapidocr"
@@ -503,6 +504,47 @@ def test_rapidocr_ncnn_gpu_fallback_and_single_worker_cap(tmp_path: Path, monkey
     assert len(b_cpu._workers) == 4
     assert "--GPU=0" in cpu_cmds[0]
     assert all("--GPU=-1" in c for c in cpu_cmds[1:])
+
+
+def test_rapidocr_ncnn_batch_pipe_dispatch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    pdf_path = tmp_path / "batch_demo.pdf"
+    doc = pymupdf.open()
+    for label in ("Page One", "Page Two"):
+        page = doc.new_page(width=500, height=700)
+        page.insert_text((40, 60), label, fontsize=20)
+    doc.save(str(pdf_path))
+    doc.close()
+
+    batch_calls: list[int] = []
+
+    class _FakeBatchWorker:
+        supports_batch = True
+
+        def recognize_batch_base64(self, img_b64_list: list[str]) -> list[list[dict[str, Any]]]:
+            batch_calls.append(len(img_b64_list))
+            return [
+                [{"box": [[10, 10], [120, 10], [120, 30], [10, 30]], "text": f"Hit {i}", "score": 0.99}]
+                for i in range(len(img_b64_list))
+            ]
+
+        def close(self) -> None:
+            pass
+
+    backend = RapidOcrBackend()
+
+    def _fake_ensure(desired_count: int) -> None:
+        del desired_count
+        if not backend._workers:
+            w = _FakeBatchWorker()
+            backend._workers.append(w)  # type: ignore[arg-type]
+            backend._worker_queue.put(w)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(backend, "_ensure_workers", _fake_ensure)
+    res = backend.ocr_pages(pdf_path, [1, 2], fast=True, rois=[(0.0, 0.0, 1.0, 0.3), (0.6, 0.3, 1.0, 1.0)])
+    assert batch_calls == [4]
+    assert [b.text for b in res[1]] == ["Hit 0", "Hit 1"]
+    assert [b.text for b in res[2]] == ["Hit 2", "Hit 3"]
+    assert res[1][0].y < 0.3 and res[1][1].x >= 0.6
 
 
 def test_llm_refine_truncation_fails_fast_records_usage_and_qwen_auto_inferred(

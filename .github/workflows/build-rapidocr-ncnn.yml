@@ -76,6 +76,8 @@ jobs:
           7z x "$env:CV_PKG.7z" -oRapidOcrNcnn\opencv-static -aoa | Out-Null
 
           Copy-Item -Force "tools\rapidocr-ncnn-json\main_json.cpp" "RapidOcrNcnn\src\main.cpp"
+          python "tools\rapidocr-ncnn-json\patch_upstream.py" RapidOcrNcnn
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Configure and build RapidOcrNcnn-json (GPU + static CRT)
         shell: pwsh
@@ -205,6 +207,7 @@ jobs:
               "--rec=ch_PP-OCRv3_rec",
               "--keys=paddleocr_keys.txt",
               "--GPU=0",
+              "--concurrency=4",
               "--doAngle=0",
               "--mostAngle=0",
               "--ensureAscii=0",
@@ -228,6 +231,7 @@ jobs:
               init_lines.append(line.strip())
               if "OCR init completed." in line:
                   break
+          assert any("batch=1" in ln for ln in init_lines), f"Missing batch=1 ready flag: {init_lines}"
 
           def ask(payload):
               proc.stdin.write(json.dumps(payload, separators=(",", ":")) + "\n")
@@ -239,8 +243,9 @@ jobs:
           res_path = ask({"image_path": str(sample)})
           b64 = base64.b64encode(sample.read_bytes()).decode("ascii")
           res_b64 = ask({"image_base64": b64})
+          res_batch = ask({"batch": [{"image_base64": b64} for _ in range(4)]})
           proc.stdin.close()
-          rc = proc.wait(timeout=10)
+          rc = proc.wait(timeout=15)
           stderr_out = proc.stderr.read() if proc.stderr else ""
           if stderr_out.strip():
               print("STDERR:", stderr_out.strip())
@@ -258,7 +263,14 @@ jobs:
           texts_path = [x["text"] for x in res_path["data"]]
           texts_b64 = [x["text"] for x in res_b64["data"]]
           assert texts_path == texts_b64, f"Mismatch between path and base64: {texts_path} vs {texts_b64}"
-          print(f"Smoke test PASSED: {len(texts_path)} blocks matched! Sample: {texts_path[:3]}")
+
+          assert res_batch.get("code") == 100 and isinstance(res_batch.get("batch"), list), f"Bad batch: {res_batch}"
+          assert len(res_batch["batch"]) == 4, f"Expected 4 batch items, got {len(res_batch['batch'])}"
+          for idx, b_res in enumerate(res_batch["batch"]):
+              assert b_res.get("code") == 100, f"batch[{idx}] failed: {b_res}"
+              b_texts = [x["text"] for x in b_res["data"]]
+              assert b_texts == texts_path, f"batch[{idx}] mismatch vs single: {b_texts[:3]} vs {texts_path[:3]}"
+          print(f"Smoke test PASSED: {len(texts_path)} blocks matched (path, base64, and 4x concurrent batch)! Sample: {texts_path[:3]}")
           '@ | Set-Content -Path "smoke_test.py" -Encoding utf8
           python smoke_test.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

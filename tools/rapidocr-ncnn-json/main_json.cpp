@@ -2,6 +2,7 @@
 #ifndef __CLIB__
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cmath>
 #include <cstdio>
@@ -11,6 +12,7 @@
 #include <iostream>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -30,9 +32,32 @@
 #include <windows.h>
 #endif
 
+extern thread_local int g_rapidocr_crnn_threads;
+
 namespace {
 
-const char *kVersion = "RapidOcrNcnn-json 1.2.0-pipe";
+const char *kVersion = "RapidOcrNcnn-json 1.3.0-mtpipe";
+
+struct CrnnThreadGuard {
+    int prev;
+    explicit CrnnThreadGuard(int count) : prev(g_rapidocr_crnn_threads) {
+        g_rapidocr_crnn_threads = (std::max)(1, count);
+    }
+    ~CrnnThreadGuard() {
+        g_rapidocr_crnn_threads = prev;
+    }
+};
+
+struct RuntimeParams {
+    int padding = 50;
+    int maxSideLen = 1024;
+    float boxScoreThresh = 0.5f;
+    float boxThresh = 0.3f;
+    float unClipRatio = 1.6f;
+    bool doAngle = false;
+    bool mostAngle = false;
+    bool ensureAscii = false;
+};
 
 void printUsage(FILE *out, const char *argv0) {
     fprintf(out, "Usage: %s [options]\n", argv0);
@@ -43,6 +68,7 @@ void printUsage(FILE *out, const char *argv0) {
     fprintf(out, "  -4, --keys <file>             Keys file name (default: paddleocr_keys.txt)\n");
     fprintf(out, "  -i, --image, --image_path <p> Single-shot image path (omit for stdin JSON pipe)\n");
     fprintf(out, "  -t, --numThread <n>           CPU thread count (default: 4)\n");
+    fprintf(out, "  -c, --concurrency <n>         In-process GPU/CRNN concurrency 1..8 (default: auto)\n");
     fprintf(out, "  -p, --padding <n>             White border padding px (default: 50)\n");
     fprintf(out, "  -s, --maxSideLen <n>          Max side length for resize (default: 1024)\n");
     fprintf(out, "  -b, --boxScoreThresh <f>      Box score threshold (default: 0.5)\n");
@@ -269,6 +295,19 @@ bool readJsonStringAt(const std::string &json, size_t &pos, std::string &out) {
     return false;
 }
 
+void skipQuotedLiteral(const std::string &json, size_t &pos) {
+    if (pos >= json.size() || json[pos] != '"') return;
+    ++pos;
+    while (pos < json.size()) {
+        char c = json[pos++];
+        if (c == '\\' && pos < json.size()) {
+            ++pos;
+        } else if (c == '"') {
+            return;
+        }
+    }
+}
+
 bool extractJsonString(const std::string &json, const std::string &key, std::string &out) {
     size_t pos = 0;
     const size_t n = json.size();
@@ -297,6 +336,80 @@ bool extractJsonString(const std::string &json, const std::string &key, std::str
     return false;
 }
 
+bool extractBatchItems(const std::string &json, std::vector<std::string> &items) {
+    items.clear();
+    if (json.empty() || json.front() != '{') return false;
+    const size_t n = json.size();
+    size_t pos = 0;
+    int braceDepth = 0;
+    while (pos < n) {
+        char c = json[pos];
+        if (c == '{') {
+            ++braceDepth;
+            ++pos;
+        } else if (c == '}') {
+            --braceDepth;
+            ++pos;
+        } else if (c == '"') {
+            if (braceDepth == 1) {
+                std::string tok;
+                if (!readJsonStringAt(json, pos, tok)) return false;
+                size_t cur = pos;
+                while (cur < n && std::isspace(static_cast<unsigned char>(json[cur]))) {
+                    ++cur;
+                }
+                if (cur < n && json[cur] == ':' && tok == "batch") {
+                    ++cur;
+                    while (cur < n && std::isspace(static_cast<unsigned char>(json[cur]))) {
+                        ++cur;
+                    }
+                    if (cur >= n || json[cur] != '[') return false;
+                    ++cur;
+                    while (cur < n) {
+                        while (cur < n && std::isspace(static_cast<unsigned char>(json[cur]))) {
+                            ++cur;
+                        }
+                        if (cur >= n) return false;
+                        if (json[cur] == ']') return true;
+                        if (json[cur] == ',') {
+                            ++cur;
+                            continue;
+                        }
+                        if (json[cur] != '{') return false;
+                        size_t objStart = cur;
+                        int depth = 0;
+                        while (cur < n) {
+                            char oc = json[cur];
+                            if (oc == '"') {
+                                skipQuotedLiteral(json, cur);
+                                continue;
+                            }
+                            if (oc == '{') {
+                                ++depth;
+                            } else if (oc == '}') {
+                                --depth;
+                                if (depth == 0) {
+                                    items.push_back(json.substr(objStart, cur - objStart + 1));
+                                    ++cur;
+                                    break;
+                                }
+                            }
+                            ++cur;
+                        }
+                        if (depth != 0) return false;
+                    }
+                    return false;
+                }
+            } else {
+                skipQuotedLiteral(json, pos);
+            }
+        } else {
+            ++pos;
+        }
+    }
+    return false;
+}
+
 std::vector<unsigned char> decodeBase64(const std::string &in) {
     std::string src = in;
     size_t comma = src.find(',');
@@ -308,8 +421,8 @@ std::vector<unsigned char> decodeBase64(const std::string &in) {
     }
 
     static int table[256];
-    static bool initialized = false;
-    if (!initialized) {
+    static std::atomic<bool> initialized(false);
+    if (!initialized.load(std::memory_order_acquire)) {
         std::fill(table, table + 256, -1);
         for (int i = 'A'; i <= 'Z'; ++i) table[i] = i - 'A';
         for (int i = 'a'; i <= 'z'; ++i) table[i] = i - 'a' + 26;
@@ -318,7 +431,7 @@ std::vector<unsigned char> decodeBase64(const std::string &in) {
         table[static_cast<unsigned char>('/')] = 63;
         table[static_cast<unsigned char>('-')] = 62;
         table[static_cast<unsigned char>('_')] = 63;
-        initialized = true;
+        initialized.store(true, std::memory_order_release);
     }
 
     std::vector<unsigned char> out;
@@ -360,7 +473,7 @@ float computeBlockScore(const TextBlock &tb) {
     return score;
 }
 
-void emitResultJson(const OcrResult &res, bool ensureAscii) {
+std::string formatResultJson(const OcrResult &res, bool ensureAscii) {
     struct Item {
         const TextBlock *block;
         std::string text;
@@ -376,9 +489,7 @@ void emitResultJson(const OcrResult &res, bool ensureAscii) {
     }
 
     if (items.empty()) {
-        printf("{\"code\":101,\"data\":[]}\n");
-        fflush(stdout);
-        return;
+        return "{\"code\":101,\"data\":[]}";
     }
 
     std::ostringstream oss;
@@ -395,10 +506,41 @@ void emitResultJson(const OcrResult &res, bool ensureAscii) {
             << "],\"score\":" << items[i].score
             << ",\"text\":\"" << escapeJson(items[i].text, ensureAscii) << "\"}";
     }
-    oss << "]}\n";
-    const std::string line = oss.str();
+    oss << "]}";
+    return oss.str();
+}
+
+void writeLine(const std::string &line) {
     fwrite(line.data(), 1, line.size(), stdout);
+    fwrite("\n", 1, 1, stdout);
     fflush(stdout);
+}
+
+std::string processOneRequest(OcrLite &ocrLite, const std::string &itemTrimmed,
+                              int crnnThreads, const RuntimeParams &params) {
+    CrnnThreadGuard guard(crnnThreads);
+    cv::Mat img;
+    std::string b64;
+    std::string imgPath;
+    if (extractJsonString(itemTrimmed, "image_base64", b64)) {
+        std::vector<unsigned char> bytes = decodeBase64(b64);
+        if (!bytes.empty()) {
+            img = cv::imdecode(bytes, cv::IMREAD_COLOR);
+        }
+    } else if (extractJsonString(itemTrimmed, "image_path", imgPath)) {
+        img = cv::imread(imgPath, cv::IMREAD_COLOR);
+    } else if (!itemTrimmed.empty() && itemTrimmed.front() != '{') {
+        img = cv::imread(itemTrimmed, cv::IMREAD_COLOR);
+    }
+
+    if (img.empty()) {
+        return "{\"code\":200,\"data\":\"Image decode or read failed\"}";
+    }
+
+    OcrResult result = ocrLite.detect(
+        img, params.padding, params.maxSideLen, params.boxScoreThresh,
+        params.boxThresh, params.unClipRatio, params.doAngle, params.mostAngle);
+    return formatResultJson(result, params.ensureAscii);
 }
 
 bool matchFlag(const std::string &arg, const char *longName, const char *shortName,
@@ -435,15 +577,9 @@ int main(int argc, char **argv) {
     std::string singleImagePath;
 
     int numThread = 4;
-    int padding = 50;
-    int maxSideLen = 1024;
-    float boxScoreThresh = 0.5f;
-    float boxThresh = 0.3f;
-    float unClipRatio = 1.6f;
-    bool doAngle = false;
-    bool mostAngle = false;
+    int reqConcurrency = -1;
     int flagGpu = -1;
-    bool ensureAscii = false;
+    RuntimeParams params;
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
@@ -473,24 +609,26 @@ int main(int argc, char **argv) {
             singleImagePath = val;
         } else if (matchFlag(arg, "numThread", "-t", i, argc, argv, val)) {
             numThread = (std::max)(1, static_cast<int>(strtol(val.c_str(), nullptr, 10)));
+        } else if (matchFlag(arg, "concurrency", "-c", i, argc, argv, val)) {
+            reqConcurrency = static_cast<int>(strtol(val.c_str(), nullptr, 10));
         } else if (matchFlag(arg, "padding", "-p", i, argc, argv, val)) {
-            padding = (std::max)(0, static_cast<int>(strtol(val.c_str(), nullptr, 10)));
+            params.padding = (std::max)(0, static_cast<int>(strtol(val.c_str(), nullptr, 10)));
         } else if (matchFlag(arg, "maxSideLen", "-s", i, argc, argv, val)) {
-            maxSideLen = static_cast<int>(strtol(val.c_str(), nullptr, 10));
+            params.maxSideLen = static_cast<int>(strtol(val.c_str(), nullptr, 10));
         } else if (matchFlag(arg, "boxScoreThresh", "-b", i, argc, argv, val)) {
-            boxScoreThresh = strtof(val.c_str(), nullptr);
+            params.boxScoreThresh = strtof(val.c_str(), nullptr);
         } else if (matchFlag(arg, "boxThresh", "-o", i, argc, argv, val)) {
-            boxThresh = strtof(val.c_str(), nullptr);
+            params.boxThresh = strtof(val.c_str(), nullptr);
         } else if (matchFlag(arg, "unClipRatio", "-u", i, argc, argv, val)) {
-            unClipRatio = strtof(val.c_str(), nullptr);
+            params.unClipRatio = strtof(val.c_str(), nullptr);
         } else if (matchFlag(arg, "doAngle", "-a", i, argc, argv, val)) {
-            doAngle = (strtol(val.c_str(), nullptr, 10) != 0);
+            params.doAngle = (strtol(val.c_str(), nullptr, 10) != 0);
         } else if (matchFlag(arg, "mostAngle", "-A", i, argc, argv, val)) {
-            mostAngle = (strtol(val.c_str(), nullptr, 10) != 0);
+            params.mostAngle = (strtol(val.c_str(), nullptr, 10) != 0);
         } else if (matchFlag(arg, "GPU", "-G", i, argc, argv, val)) {
             flagGpu = static_cast<int>(strtol(val.c_str(), nullptr, 10));
         } else if (matchFlag(arg, "ensureAscii", nullptr, i, argc, argv, val)) {
-            ensureAscii = (strtol(val.c_str(), nullptr, 10) != 0);
+            params.ensureAscii = (strtol(val.c_str(), nullptr, 10) != 0);
         } else {
             fprintf(stderr, "Ignoring unknown option: %s\n", arg.c_str());
         }
@@ -536,6 +674,9 @@ int main(int argc, char **argv) {
     }
 #endif
 
+    int concurrency = (reqConcurrency >= 1) ? reqConcurrency : ((effectiveGpu >= 0) ? 4 : 1);
+    concurrency = (std::max)(1, (std::min)(8, concurrency));
+
     OcrLite ocrLite;
     ocrLite.setNumThread(numThread);
     ocrLite.initLogger(false, false, false);
@@ -545,53 +686,78 @@ int main(int argc, char **argv) {
         return -1;
     }
 
-    printf("RapidOcrNcnn-json ready (gpu=%d, gpu_count=%d, threads=%d)\n",
-           effectiveGpu, gpuCount, numThread);
+    // Warm up base64 lookup table before spawning worker threads
+    (void)decodeBase64("");
+
+    printf("RapidOcrNcnn-json ready (gpu=%d, gpu_count=%d, threads=%d, concurrency=%d, batch=1)\n",
+           effectiveGpu, gpuCount, numThread, concurrency);
     printf("OCR init completed.\n");
     fflush(stdout);
 
     if (!singleImagePath.empty()) {
         cv::Mat img = cv::imread(singleImagePath, cv::IMREAD_COLOR);
         if (img.empty()) {
-            printf("{\"code\":200,\"data\":\"Image decode or read failed\"}\n");
-            fflush(stdout);
+            writeLine("{\"code\":200,\"data\":\"Image decode or read failed\"}");
             return -1;
         }
+        CrnnThreadGuard guard(concurrency);
         OcrResult result = ocrLite.detect(
-            img, padding, maxSideLen, boxScoreThresh, boxThresh, unClipRatio, doAngle, mostAngle);
-        emitResultJson(result, ensureAscii);
+            img, params.padding, params.maxSideLen, params.boxScoreThresh,
+            params.boxThresh, params.unClipRatio, params.doAngle, params.mostAngle);
+        writeLine(formatResultJson(result, params.ensureAscii));
         return 0;
     }
 
     std::string line;
+    std::vector<std::string> batchItems;
     while (std::getline(std::cin, line)) {
         std::string trimmed = trimWhitespace(line);
         if (trimmed.empty()) continue;
         if (trimmed == "exit" || trimmed == "quit") break;
 
-        cv::Mat img;
-        std::string b64;
-        std::string imgPath;
-        if (extractJsonString(trimmed, "image_base64", b64)) {
-            std::vector<unsigned char> bytes = decodeBase64(b64);
-            if (!bytes.empty()) {
-                img = cv::imdecode(bytes, cv::IMREAD_COLOR);
+        if (extractBatchItems(trimmed, batchItems)) {
+            if (batchItems.empty()) {
+                writeLine("{\"code\":100,\"batch\":[]}");
+                continue;
             }
-        } else if (extractJsonString(trimmed, "image_path", imgPath)) {
-            img = cv::imread(imgPath, cv::IMREAD_COLOR);
-        } else if (trimmed.front() != '{') {
-            img = cv::imread(trimmed, cv::IMREAD_COLOR);
-        }
+            const int n = static_cast<int>(batchItems.size());
+            const int outerThreads = (std::min)(n, concurrency);
+            const int innerCrnnThreads = (std::max)(1, concurrency / outerThreads);
+            std::vector<std::string> results(n);
 
-        if (img.empty()) {
-            printf("{\"code\":200,\"data\":\"Image decode or read failed\"}\n");
-            fflush(stdout);
+            if (outerThreads <= 1) {
+                for (int i = 0; i < n; ++i) {
+                    results[i] = processOneRequest(ocrLite, batchItems[i], innerCrnnThreads, params);
+                }
+            } else {
+                std::atomic<int> nextIdx(0);
+                std::vector<std::thread> pool;
+                pool.reserve(outerThreads);
+                for (int w = 0; w < outerThreads; ++w) {
+                    pool.emplace_back([&]() {
+                        for (;;) {
+                            int idx = nextIdx.fetch_add(1);
+                            if (idx >= n) break;
+                            results[idx] = processOneRequest(ocrLite, batchItems[idx], innerCrnnThreads, params);
+                        }
+                    });
+                }
+                for (auto &t : pool) {
+                    t.join();
+                }
+            }
+
+            std::string out = "{\"code\":100,\"batch\":[";
+            for (int i = 0; i < n; ++i) {
+                if (i > 0) out.push_back(',');
+                out.append(results[i]);
+            }
+            out.append("]}");
+            writeLine(out);
             continue;
         }
 
-        OcrResult result = ocrLite.detect(
-            img, padding, maxSideLen, boxScoreThresh, boxThresh, unClipRatio, doAngle, mostAngle);
-        emitResultJson(result, ensureAscii);
+        writeLine(processOneRequest(ocrLite, trimmed, concurrency, params));
     }
 
     return 0;
