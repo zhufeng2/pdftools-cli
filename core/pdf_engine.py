@@ -786,7 +786,7 @@ def detect_toc_pages(
     roman_anchors: dict[int, int] = {}
     hard_cap = min(total_pages, max(max_scan_pages, 35))
     search_cap = min(total_pages, 25)
-    batch_size = 4
+    batch_size = max(1, int(getattr(ocr_backend, "probe_batch_size", 4) or 4)) if use_rapid_strip_probe else 4
 
     cur = 1
     while cur <= hard_cap and state != "DONE":

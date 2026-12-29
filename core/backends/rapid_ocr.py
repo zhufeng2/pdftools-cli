@@ -1,12 +1,15 @@
-"""Lightweight zero-Python-dep C++ OCR backend powered by RapidOCR-json (PP-OCRv4 Mobile ONNX)."""
+"""Lightweight zero-Python-dep C++ OCR backend powered by RapidOcrNcnn-json (Vulkan GPU/CPU) or RapidOCR-json (PP-OCRv4 ONNX)."""
 from __future__ import annotations
 
 import atexit
 import base64
 import concurrent.futures
+import ctypes
+from dataclasses import dataclass
 import json
 import os
 import queue
+import re
 import shutil
 import subprocess
 import sys
@@ -20,24 +23,167 @@ from core.models import LineBox
 
 RoiTuple = tuple[float, float, float, float]
 
+
+@dataclass(frozen=True, slots=True)
+class RapidOcrTier:
+    """Hardware-scaled concurrency profile for RapidOCR-json worker pool."""
+
+    name: str
+    workers: int
+    threads_per_worker: int
+    probe_batch_size: int
+
+
+RAPIDOCR_TIERS: dict[str, RapidOcrTier] = {
+    "eco": RapidOcrTier(name="eco", workers=2, threads_per_worker=2, probe_batch_size=4),
+    "balanced": RapidOcrTier(name="balanced", workers=4, threads_per_worker=2, probe_batch_size=4),
+    "performance": RapidOcrTier(name="performance", workers=4, threads_per_worker=4, probe_batch_size=4),
+    "turbo": RapidOcrTier(name="turbo", workers=8, threads_per_worker=3, probe_batch_size=6),
+}
+
+
+def _detect_memory_gb() -> tuple[float, float]:
+    """Return (total_gb, available_gb) with zero external dependencies."""
+    if sys.platform == "win32":
+        class _MemoryStatusEx(ctypes.Structure):
+            _fields_ = [
+                ("dwLength", ctypes.c_ulong),
+                ("dwMemoryLoad", ctypes.c_ulong),
+                ("ullTotalPhys", ctypes.c_ulonglong),
+                ("ullAvailPhys", ctypes.c_ulonglong),
+                ("ullTotalPageFile", ctypes.c_ulonglong),
+                ("ullAvailPageFile", ctypes.c_ulonglong),
+                ("ullTotalVirtual", ctypes.c_ulonglong),
+                ("ullAvailVirtual", ctypes.c_ulonglong),
+                ("sullAvailExtendedVirtual", ctypes.c_ulonglong),
+            ]
+
+        try:
+            stat = _MemoryStatusEx()
+            stat.dwLength = ctypes.sizeof(_MemoryStatusEx)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):  # type: ignore[attr-defined]
+                gb = float(1024 ** 3)
+                return stat.ullTotalPhys / gb, stat.ullAvailPhys / gb
+        except Exception:
+            pass
+    elif sys.platform.startswith("linux"):
+        try:
+            info: dict[str, int] = {}
+            for line in Path("/proc/meminfo").read_text(encoding="utf-8", errors="ignore").splitlines():
+                parts = line.split()
+                if len(parts) >= 2 and parts[0] in ("MemTotal:", "MemAvailable:"):
+                    info[parts[0]] = int(parts[1])
+            if "MemTotal:" in info and "MemAvailable:" in info:
+                return info["MemTotal:"] / (1024.0 * 1024.0), info["MemAvailable:"] / (1024.0 * 1024.0)
+        except Exception:
+            pass
+    return 8.0, 4.0
+
+
+def select_rapidocr_tier(
+    *,
+    tier: str | None = None,
+    cpus: int | None = None,
+    avail_ram_gb: float | None = None,
+) -> RapidOcrTier:
+    """Select an OCR concurrency tier explicitly (arg / PDFTOOLS_OCR_TIER) or from host CPU & RAM."""
+    req = (tier if tier is not None else os.environ.get("PDFTOOLS_OCR_TIER", "")).strip().lower()
+    if req and req != "auto":
+        chosen = RAPIDOCR_TIERS.get(req)
+        if chosen is None:
+            valid = ", ".join(RAPIDOCR_TIERS.keys())
+            raise ValueError(f"Unsupported PDFTOOLS_OCR_TIER '{req}'. Choose from: auto, {valid}")
+        return chosen
+
+    eff_cpus = max(1, int(cpus if cpus is not None else (os.cpu_count() or 4)))
+    eff_ram = float(avail_ram_gb if avail_ram_gb is not None else _detect_memory_gb()[1])
+
+    if eff_cpus <= 4 or eff_ram < 2.0:
+        base = RAPIDOCR_TIERS["eco"]
+    elif eff_cpus <= 8 or eff_ram < 4.0:
+        base = RAPIDOCR_TIERS["balanced"]
+    elif eff_cpus >= 24 and eff_ram >= 8.0:
+        base = RAPIDOCR_TIERS["turbo"]
+    else:
+        base = RAPIDOCR_TIERS["performance"]
+
+    # Budget ~350 MB/worker and leave at least 60% of currently free RAM untouched
+    max_by_ram = max(1, int((eff_ram * 0.40) / 0.35))
+    safe_workers = max(1, min(base.workers, max_by_ram))
+    if safe_workers == base.workers:
+        return base
+    return RapidOcrTier(
+        name=base.name,
+        workers=safe_workers,
+        threads_per_worker=max(1, min(4, eff_cpus // safe_workers)),
+        probe_batch_size=base.probe_batch_size,
+    )
+
 DEFAULT_CACHE_DIR = Path.home() / ".cache" / "pdftools-cli" / "rapidocr-json"
 DEFAULT_DET_MODEL = "ch_PP-OCRv4_det_infer.onnx"
 DEFAULT_CLS_MODEL = "ch_ppocr_mobile_v2.0_cls_infer.onnx"
 DEFAULT_REC_MODEL = "rec_ch_PP-OCRv4_infer.onnx"
 DEFAULT_KEYS_FILE = "dict_chinese.txt"
 
+NCNN_DEFAULT_DET_MODEL = "ch_PP-OCRv3_det"
+NCNN_DEFAULT_CLS_MODEL = "cls-sim-op"
+NCNN_DEFAULT_REC_MODEL = "ch_PP-OCRv3_rec"
+NCNN_DEFAULT_KEYS_FILE = "paddleocr_keys.txt"
+
+_GPU_INIT_RE = re.compile(r"\bgpu=(-?\d+)\b")
+
+
+def _detect_engine_kind(exe_path: Path) -> str:
+    """Return 'ncnn' for RapidOcrNcnn-json / NCNN model packs, else 'onnx'."""
+    if exe_path.name.lower().startswith("rapidocrncnn"):
+        return "ncnn"
+    models_dir = exe_path.parent / "models"
+    if models_dir.is_dir():
+        has_param = any(models_dir.glob("*.param"))
+        has_bin = any(models_dir.glob("*.bin"))
+        has_onnx = any(models_dir.glob("*.onnx"))
+        if has_param and has_bin and not has_onnx:
+            return "ncnn"
+    return "onnx"
+
+
+def _resolve_requested_gpu(engine_kind: str) -> int:
+    """Resolve requested Vulkan GPU index from PDFTOOLS_OCR_GPU (NCNN engine only)."""
+    if engine_kind != "ncnn":
+        return -1
+    raw = os.environ.get("PDFTOOLS_OCR_GPU", "auto").strip().lower()
+    if raw in ("off", "cpu", "-1", "none", "false", "0-cpu"):
+        return -1
+    if raw in ("", "auto", "on", "true", "vulkan", "gpu"):
+        return 0
+    if raw.isdigit():
+        return int(raw)
+    return 0
+
 
 def find_rapidocr_json_exe(cache_dir: Path | None = None) -> Path | None:
-    """Locate RapidOCR-json executable from env var, local cache dir, or PATH."""
+    """Locate RapidOcrNcnn-json or RapidOCR-json executable from env var, cache dir, or PATH."""
     env_exe = os.environ.get("PDFTOOLS_RAPIDOCR_EXE", "").strip()
     if env_exe:
         cand = Path(env_exe).expanduser()
         if cand.is_file():
             return cand.resolve()
 
+    pref = os.environ.get("PDFTOOLS_OCR_ENGINE", "").strip().lower()
+    if pref == "ncnn":
+        direct_names: tuple[str, ...] = ("RapidOcrNcnn-json.exe", "RapidOcrNcnn-json")
+    elif pref == "onnx":
+        direct_names = ("RapidOCR-json.exe", "RapidOCR-json")
+    else:
+        direct_names = (
+            "RapidOcrNcnn-json.exe",
+            "RapidOcrNcnn-json",
+            "RapidOCR-json.exe",
+            "RapidOCR-json",
+        )
+
     root = (cache_dir or DEFAULT_CACHE_DIR).expanduser()
     if root.is_dir():
-        direct_names = ("RapidOCR-json.exe", "RapidOCR-json")
         for name in direct_names:
             cand = root / name
             if cand.is_file():
@@ -47,7 +193,7 @@ def find_rapidocr_json_exe(cache_dir: Path | None = None) -> Path | None:
             if matches and matches[0].is_file():
                 return matches[0].resolve()
 
-    for name in ("RapidOCR-json.exe", "RapidOCR-json"):
+    for name in direct_names:
         found = shutil.which(name)
         if found:
             return Path(found).resolve()
@@ -55,10 +201,29 @@ def find_rapidocr_json_exe(cache_dir: Path | None = None) -> Path | None:
 
 
 def _resolve_model_paths(exe_path: Path) -> tuple[Path, str, str, str, str]:
-    """Locate models directory and PP-OCRv4 model filenames next to RapidOCR-json executable."""
+    """Locate models directory and NCNN or ONNX model filenames next to OCR executable."""
     models_dir = exe_path.parent / "models"
     if not models_dir.is_dir():
         raise FileNotFoundError(f"RapidOCR-json models directory not found at {models_dir}")
+
+    if _detect_engine_kind(exe_path) == "ncnn":
+        det = NCNN_DEFAULT_DET_MODEL
+        cls = NCNN_DEFAULT_CLS_MODEL
+        rec = NCNN_DEFAULT_REC_MODEL
+        keys = (
+            NCNN_DEFAULT_KEYS_FILE
+            if (models_dir / NCNN_DEFAULT_KEYS_FILE).is_file()
+            else "ppocr_keys_v1.txt"
+        )
+        for base in (det, cls, rec):
+            for ext in (".param", ".bin"):
+                fpath = models_dir / f"{base}{ext}"
+                if not fpath.is_file():
+                    raise FileNotFoundError(f"Required RapidOcrNcnn-json model file missing: {fpath}")
+        keys_path = models_dir / keys
+        if not keys_path.is_file():
+            raise FileNotFoundError(f"Required RapidOcrNcnn-json keys file missing: {keys_path}")
+        return models_dir, det, cls, rec, keys
 
     det = DEFAULT_DET_MODEL if (models_dir / DEFAULT_DET_MODEL).is_file() else "ch_PP-OCRv3_det_infer.onnx"
     rec = (
@@ -150,17 +315,20 @@ def _rapidjson_data_to_line_boxes(
 
 
 class _RapidJsonWorker:
-    """Single persistent RapidOCR-json.exe stdin/stdout JSON pipe worker."""
+    """Single persistent RapidOcrNcnn-json / RapidOCR-json stdin/stdout JSON pipe worker."""
 
-    def __init__(self, cmd: list[str]) -> None:
-        self._cmd = cmd
+    def __init__(self, cmd: list[str], *, fallback_cmd: list[str] | None = None) -> None:
+        self._cmd = list(cmd)
+        self._fallback_cmd = list(fallback_cmd) if fallback_cmd else None
         self._proc: subprocess.Popen[str] | None = None
+        self.gpu_active: bool = False
+        self.gpu_index: int = -1
         self._start()
 
-    def _start(self) -> None:
+    def _launch_once(self, cmd: list[str]) -> tuple[subprocess.Popen[str], int]:
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
         proc = subprocess.Popen(
-            self._cmd,
+            cmd,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -171,6 +339,7 @@ class _RapidJsonWorker:
         )
         assert proc.stdout is not None
         init_lines: list[str] = []
+        gpu_idx = -1
         while True:
             line = proc.stdout.readline()
             if not line:
@@ -179,10 +348,28 @@ class _RapidJsonWorker:
                 raise RuntimeError(
                     f"RapidOCR-json exited before initialization: {' | '.join(init_lines)} {err_out}".strip()
                 )
-            init_lines.append(line.strip())
+            stripped = line.strip()
+            init_lines.append(stripped)
+            m = _GPU_INIT_RE.search(stripped)
+            if m:
+                gpu_idx = int(m.group(1))
             if "OCR init completed." in line:
                 break
+        return proc, gpu_idx
+
+    def _start(self) -> None:
+        try:
+            proc, gpu_idx = self._launch_once(self._cmd)
+        except RuntimeError:
+            if self._fallback_cmd is None or self._fallback_cmd == self._cmd:
+                raise
+            fb_cmd = list(self._fallback_cmd)
+            self._fallback_cmd = None
+            proc, gpu_idx = self._launch_once(fb_cmd)
+            self._cmd = fb_cmd
         self._proc = proc
+        self.gpu_index = gpu_idx
+        self.gpu_active = gpu_idx >= 0
 
     def recognize_base64(self, img_b64: str) -> list[dict[str, Any]]:
         if self._proc is None or self._proc.poll() is not None:
@@ -235,14 +422,27 @@ class RapidOcrBackend:
         exe_path: str | Path | None = None,
         cache_dir: Path | None = None,
         max_workers: int | None = None,
+        tier: str | None = None,
     ) -> None:
         self._explicit_exe = Path(exe_path).expanduser().resolve() if exe_path else None
         self._cache_dir = cache_dir
         self._max_workers = max_workers
+        self._requested_tier = tier
+        self._resolved_tier: RapidOcrTier | None = None
         self._pool_lock = threading.Lock()
         self._workers: list[_RapidJsonWorker] = []
         self._worker_queue: queue.Queue[_RapidJsonWorker] = queue.Queue()
         self._atexit_registered = False
+
+    @property
+    def active_tier(self) -> RapidOcrTier:
+        if self._resolved_tier is None:
+            self._resolved_tier = select_rapidocr_tier(tier=self._requested_tier)
+        return self._resolved_tier
+
+    @property
+    def probe_batch_size(self) -> int:
+        return self.active_tier.probe_batch_size
 
     def _resolve_exe(self) -> Path | None:
         if self._explicit_exe is not None:
@@ -262,16 +462,35 @@ class RapidOcrBackend:
     def describe(self) -> dict[str, Any]:
         exe = self._resolve_exe()
         avail = self.is_available()
+        engine_kind = _detect_engine_kind(exe) if exe is not None else "onnx"
+        req_gpu = _resolve_requested_gpu(engine_kind) if exe is not None else -1
+        if not avail:
+            mode = None
+        elif engine_kind == "ncnn":
+            mode = "rapidocr_ncnn:ppocrv3_vulkan" if req_gpu >= 0 else "rapidocr_ncnn:ppocrv3_cpu"
+        else:
+            mode = "rapidocr_json:ppocrv4_mobile"
+        cpus = os.cpu_count() or 4
+        _, avail_ram_gb = _detect_memory_gb()
+        tier = select_rapidocr_tier(tier=self._requested_tier, cpus=cpus, avail_ram_gb=avail_ram_gb)
         return {
             "name": self.name,
             "available": avail,
-            "mode": "rapidocr_json:ppocrv4_mobile" if avail else None,
+            "engine": engine_kind,
+            "mode": mode,
+            "gpu_requested": req_gpu,
             "exe_path": str(exe) if exe is not None else None,
+            "tier": tier.name,
+            "workers": 1 if (engine_kind == "ncnn" and req_gpu >= 0 and self._max_workers is None) else tier.workers,
+            "threads_per_worker": tier.threads_per_worker,
+            "probe_batch_size": tier.probe_batch_size,
+            "cpu_count": cpus,
+            "available_ram_gb": round(avail_ram_gb, 1),
         }
 
-    def _build_worker_cmd(self, exe: Path, threads_per_worker: int) -> list[str]:
+    def _build_worker_cmd(self, exe: Path, threads_per_worker: int, *, gpu_index: int = -1) -> list[str]:
         models_dir, det, cls, rec, keys = _resolve_model_paths(exe)
-        return [
+        cmd = [
             str(exe),
             f"--models={models_dir}",
             f"--det={det}",
@@ -284,39 +503,84 @@ class RapidOcrBackend:
             "--boxScoreThresh=0.35",
             "--boxThresh=0.3",
             f"--numThread={threads_per_worker}",
-            "--ensureAscii=0",
         ]
+        if _detect_engine_kind(exe) == "ncnn":
+            cmd.append(f"--GPU={gpu_index}")
+        cmd.append("--ensureAscii=0")
+        return cmd
 
     def _ensure_workers(self, desired_count: int) -> None:
         exe = self._resolve_exe()
         if exe is None:
             raise RuntimeError(
-                "RapidOCR-json executable not found. Place RapidOCR-json.exe + PP-OCRv4 models under "
+                "RapidOCR executable not found. Place RapidOcrNcnn-json.exe or RapidOCR-json.exe + models under "
                 f"{DEFAULT_CACHE_DIR} or set PDFTOOLS_RAPIDOCR_EXE."
             )
+        engine_kind = _detect_engine_kind(exe)
+        req_gpu = _resolve_requested_gpu(engine_kind)
         cpus = os.cpu_count() or 4
-        cap = self._max_workers or min(4, max(1, cpus // 4))
+        tier = self.active_tier
+        env_workers_raw = os.environ.get("PDFTOOLS_OCR_WORKERS", "").strip()
+        env_workers = int(env_workers_raw) if env_workers_raw.isdigit() and int(env_workers_raw) >= 1 else None
+        explicit_cap = self._max_workers or env_workers
+        cap = explicit_cap or tier.workers
         target = max(1, min(cap, desired_count))
-        threads_per_worker = max(1, min(6, cpus // cap))
+        threads_per_worker = (
+            tier.threads_per_worker
+            if explicit_cap is None
+            else max(1, min(4, cpus // cap))
+        )
 
         with self._pool_lock:
+            if not self._atexit_registered:
+                atexit.register(self.close)
+                self._atexit_registered = True
+
+            if engine_kind == "ncnn" and req_gpu >= 0 and explicit_cap is None:
+                cpu_cmd = self._build_worker_cmd(exe, threads_per_worker, gpu_index=-1)
+                if not self._workers:
+                    gpu_cmd = self._build_worker_cmd(exe, threads_per_worker, gpu_index=req_gpu)
+                    first = _RapidJsonWorker(gpu_cmd, fallback_cmd=cpu_cmd)
+                    self._workers.append(first)
+                    self._worker_queue.put(first)
+                if self._workers[0].gpu_active:
+                    return
+                missing = target - len(self._workers)
+                if missing <= 0:
+                    return
+                if missing == 1:
+                    w = _RapidJsonWorker(cpu_cmd)
+                    self._workers.append(w)
+                    self._worker_queue.put(w)
+                else:
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=missing) as boot_pool:
+                        new_workers = list(boot_pool.map(lambda _: _RapidJsonWorker(cpu_cmd), range(missing)))
+                    for w in new_workers:
+                        self._workers.append(w)
+                        self._worker_queue.put(w)
+                return
+
             missing = target - len(self._workers)
             if missing <= 0:
                 return
-            cmd = self._build_worker_cmd(exe, threads_per_worker)
+            cmd = self._build_worker_cmd(exe, threads_per_worker, gpu_index=req_gpu)
+            fb_cmd = (
+                self._build_worker_cmd(exe, threads_per_worker, gpu_index=-1)
+                if (engine_kind == "ncnn" and req_gpu >= 0)
+                else None
+            )
             if missing == 1:
-                w = _RapidJsonWorker(cmd)
+                w = _RapidJsonWorker(cmd, fallback_cmd=fb_cmd)
                 self._workers.append(w)
                 self._worker_queue.put(w)
             else:
                 with concurrent.futures.ThreadPoolExecutor(max_workers=missing) as boot_pool:
-                    new_workers = list(boot_pool.map(lambda _: _RapidJsonWorker(cmd), range(missing)))
+                    new_workers = list(
+                        boot_pool.map(lambda _: _RapidJsonWorker(cmd, fallback_cmd=fb_cmd), range(missing))
+                    )
                 for w in new_workers:
                     self._workers.append(w)
                     self._worker_queue.put(w)
-            if not self._atexit_registered:
-                atexit.register(self.close)
-                self._atexit_registered = True
 
     def close(self) -> None:
         with self._pool_lock:

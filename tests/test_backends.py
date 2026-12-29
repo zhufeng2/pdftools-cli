@@ -376,6 +376,135 @@ def test_detect_toc_pages_uses_strip_probe_for_rapidocr_only(tmp_path: Path) -> 
     assert apple_mock.seen_rois[0] == (FULL_PAGE_ROI,)
 
 
+def test_rapidocr_hardware_tier_selection(monkeypatch: pytest.MonkeyPatch) -> None:
+    from core.backends.rapid_ocr import select_rapidocr_tier
+
+    monkeypatch.delenv("PDFTOOLS_OCR_TIER", raising=False)
+    eco_cpu = select_rapidocr_tier(cpus=4, avail_ram_gb=16.0)
+    assert eco_cpu.name == "eco" and eco_cpu.workers == 2 and eco_cpu.threads_per_worker == 2
+
+    eco_ram = select_rapidocr_tier(cpus=16, avail_ram_gb=1.5)
+    assert eco_ram.name == "eco" and eco_ram.workers == 1
+
+    bal = select_rapidocr_tier(cpus=8, avail_ram_gb=8.0)
+    assert bal.name == "balanced" and bal.workers == 4 and bal.threads_per_worker == 2
+
+    perf = select_rapidocr_tier(cpus=16, avail_ram_gb=16.0)
+    assert perf.name == "performance" and perf.workers == 4 and perf.threads_per_worker == 4 and perf.probe_batch_size == 4
+
+    turbo = select_rapidocr_tier(cpus=32, avail_ram_gb=32.0)
+    assert turbo.name == "turbo" and turbo.workers == 8 and turbo.threads_per_worker == 3 and turbo.probe_batch_size == 6
+
+    monkeypatch.setenv("PDFTOOLS_OCR_TIER", "eco")
+    assert select_rapidocr_tier(cpus=32, avail_ram_gb=64.0).name == "eco"
+
+    monkeypatch.setenv("PDFTOOLS_OCR_TIER", "invalid_tier")
+    with pytest.raises(ValueError, match="PDFTOOLS_OCR_TIER"):
+        select_rapidocr_tier()
+
+
+def test_rapidocr_ncnn_discovery_and_model_resolution(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from core.backends.rapid_ocr import _detect_engine_kind, _resolve_model_paths, find_rapidocr_json_exe
+
+    monkeypatch.delenv("PDFTOOLS_RAPIDOCR_EXE", raising=False)
+    monkeypatch.delenv("PDFTOOLS_OCR_ENGINE", raising=False)
+
+    # Create fake ONNX bundle
+    onnx_dir = tmp_path / "onnx_pack"
+    (onnx_dir / "models").mkdir(parents=True)
+    onnx_exe = onnx_dir / "RapidOCR-json.exe"
+    onnx_exe.write_bytes(b"")
+    for fname in (
+        "ch_PP-OCRv4_det_infer.onnx",
+        "ch_ppocr_mobile_v2.0_cls_infer.onnx",
+        "rec_ch_PP-OCRv4_infer.onnx",
+        "dict_chinese.txt",
+    ):
+        (onnx_dir / "models" / fname).write_bytes(b"x")
+
+    # Create fake NCNN bundle
+    ncnn_dir = tmp_path / "ncnn_pack"
+    (ncnn_dir / "models").mkdir(parents=True)
+    ncnn_exe = ncnn_dir / "RapidOcrNcnn-json.exe"
+    ncnn_exe.write_bytes(b"")
+    for base in ("ch_PP-OCRv3_det", "cls-sim-op", "ch_PP-OCRv3_rec"):
+        (ncnn_dir / "models" / f"{base}.param").write_bytes(b"p")
+        (ncnn_dir / "models" / f"{base}.bin").write_bytes(b"b")
+    (ncnn_dir / "models" / "paddleocr_keys.txt").write_bytes(b"k\n")
+
+    assert find_rapidocr_json_exe(tmp_path) == ncnn_exe.resolve()
+    assert _detect_engine_kind(ncnn_exe) == "ncnn"
+    _, det, cls, rec, keys = _resolve_model_paths(ncnn_exe)
+    assert (det, cls, rec, keys) == ("ch_PP-OCRv3_det", "cls-sim-op", "ch_PP-OCRv3_rec", "paddleocr_keys.txt")
+
+    # Removing one required .bin must fail validation
+    (ncnn_dir / "models" / "ch_PP-OCRv3_rec.bin").unlink()
+    with pytest.raises(FileNotFoundError, match="ch_PP-OCRv3_rec.bin"):
+        _resolve_model_paths(ncnn_exe)
+
+    # PDFTOOLS_OCR_ENGINE=onnx forces ONNX selection
+    monkeypatch.setenv("PDFTOOLS_OCR_ENGINE", "onnx")
+    assert find_rapidocr_json_exe(tmp_path) == onnx_exe.resolve()
+    assert _detect_engine_kind(onnx_exe) == "onnx"
+
+
+def test_rapidocr_ncnn_gpu_fallback_and_single_worker_cap(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from core.backends.rapid_ocr import _RapidJsonWorker
+
+    # 1. _RapidJsonWorker falls back cleanly to --GPU=-1 when initial GPU start fails
+    attempts: list[list[str]] = []
+
+    def _fake_launch(self: _RapidJsonWorker, cmd: list[str]) -> tuple[Any, int]:
+        attempts.append(list(cmd))
+        if "--GPU=0" in cmd:
+            raise RuntimeError("Vulkan init failed")
+        return object(), -1
+
+    monkeypatch.setattr(_RapidJsonWorker, "_launch_once", _fake_launch)
+    worker = _RapidJsonWorker(["exe", "--GPU=0"], fallback_cmd=["exe", "--GPU=-1"])
+    assert attempts == [["exe", "--GPU=0"], ["exe", "--GPU=-1"]]
+    assert worker.gpu_active is False and worker.gpu_index == -1
+
+    # 2. Prepare fake NCNN bundle for RapidOcrBackend pool tests
+    (tmp_path / "models").mkdir(parents=True)
+    ncnn_exe = tmp_path / "RapidOcrNcnn-json.exe"
+    ncnn_exe.write_bytes(b"")
+    for base in ("ch_PP-OCRv3_det", "cls-sim-op", "ch_PP-OCRv3_rec"):
+        (tmp_path / "models" / f"{base}.param").write_bytes(b"p")
+        (tmp_path / "models" / f"{base}.bin").write_bytes(b"b")
+    (tmp_path / "models" / "paddleocr_keys.txt").write_bytes(b"k\n")
+
+    monkeypatch.delenv("PDFTOOLS_OCR_WORKERS", raising=False)
+    monkeypatch.delenv("PDFTOOLS_OCR_GPU", raising=False)
+
+    # 2a. When worker #1 activates Vulkan GPU (gpu=0), pool stays capped at 1 worker
+    gpu_cmds: list[list[str]] = []
+
+    def _fake_gpu_launch(self: _RapidJsonWorker, cmd: list[str]) -> tuple[Any, int]:
+        gpu_cmds.append(list(cmd))
+        return object(), 0
+
+    monkeypatch.setattr(_RapidJsonWorker, "_launch_once", _fake_gpu_launch)
+    b_gpu = RapidOcrBackend(exe_path=ncnn_exe, tier="balanced")
+    b_gpu._ensure_workers(8)
+    assert len(b_gpu._workers) == 1
+    assert len(gpu_cmds) == 1 and "--GPU=0" in gpu_cmds[0]
+
+    # 2b. When worker #1 falls back to CPU (gpu=-1), pool scales to tier workers on --GPU=-1
+    cpu_cmds: list[list[str]] = []
+
+    def _fake_cpu_launch(self: _RapidJsonWorker, cmd: list[str]) -> tuple[Any, int]:
+        cpu_cmds.append(list(cmd))
+        return object(), -1
+
+    monkeypatch.setattr(_RapidJsonWorker, "_launch_once", _fake_cpu_launch)
+    b_cpu = RapidOcrBackend(exe_path=ncnn_exe, tier="balanced")
+    b_cpu._ensure_workers(8)
+    assert len(b_cpu._workers) == 4
+    assert "--GPU=0" in cpu_cmds[0]
+    assert all("--GPU=-1" in c for c in cpu_cmds[1:])
+
+
 def test_llm_refine_truncation_fails_fast_records_usage_and_qwen_auto_inferred(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
