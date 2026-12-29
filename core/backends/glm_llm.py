@@ -20,7 +20,7 @@ from core.config import (
     infer_llm_provider,
 )
 from core.models import LineBox, TocNode
-from core.toc_parser import parse_roman
+from core.toc_parser import parse_roman, valid_monotonic_indices
 
 DEFAULT_BASE_URL = "https://open.bigmodel.cn/api/paas/v4/chat/completions"
 DEFAULT_MODEL = "glm-4-flash"
@@ -48,7 +48,7 @@ _REFINE_SYSTEM_PROMPT = (
     "Parse book TOC lines (indent_tier|text or imgP x y xr text) into clean TOC entries.\n"
     "Rules: merge wrapped titles; drop running headers/footers/Contents/目录 banners; fix OCR typos; "
     "level 1=Part/Ch/Preface/Appendix/Ref, 2=1.1/附录A, 3=1.1.1 (no >+1 jump; year ranges like 2020-2025 are NOT section numbers); "
-    "keep printed chapter/section numbers; page=int for Arabic (monotonic, <=total_pages, fix OCR spikes/missing '1') or lowercase Roman string like \"iv\".\n"
+    "keep printed chapter/section numbers; page=int for Arabic (strictly non-decreasing, <=total_pages, fix OCR digit glitches esp. 7<->1 and split digits like '4 65'->465) or lowercase Roman string like \"iv\".\n"
     "Output minified single-line JSON ONLY: {\"e\":[[level,\"title\",page],...]}"
 )
 
@@ -75,6 +75,14 @@ _POLISH_SYSTEM_PROMPT = (
     "Do NOT change valid pages; ONLY repair page if it breaks monotonic order or exceeds total_pages.\n"
     "Output minified single-line JSON ONLY containing ONLY modified items (omit unchanged items): "
     "{\"p\":[[id,level,page,\"fixed_title\"],...]} (use {\"p\":[]} if nothing needs fixing)."
+)
+
+_ANOMALY_REPAIR_SYSTEM_PROMPT = (
+    "Repair ONLY lines marked FIX in a partial book TOC (OK lines are immutable valid anchors).\n"
+    "Format: TAG id|level|page|title [lo..hi]\n"
+    "Each FIX line has an OCR page error (misread digit, split leading digit left at end of title, or dropped digit). "
+    "Infer the exact printed page inside [lo..hi] (non-decreasing across consecutive FIX lines) and strip any split page digit from title.\n"
+    "Output minified single-line JSON ONLY: {\"p\":[[id,page,\"cleaned_title\"],...]} (use \"\" for title if unchanged)."
 )
 
 
@@ -155,35 +163,7 @@ def _extract_zhipu_error_code(resp: requests.Response) -> str | None:
     return None
 
 
-def _valid_monotonic_indices(nodes: Sequence[TocNode], total_pages: int) -> set[int]:
-    """Compute indices of non-Roman nodes forming a longest non-decreasing valid book_page chain."""
-    seq: list[tuple[int, int]] = []
-    for idx, n in enumerate(nodes):
-        if not n.is_roman and n.book_page is not None and 1 <= n.book_page <= total_pages:
-            seq.append((idx, n.book_page))
-    if not seq:
-        return set()
-
-    tails_val: list[int] = []
-    tails_pos: list[int] = []
-    parent = [-1] * len(seq)
-    for pos, (_, val) in enumerate(seq):
-        i = bisect_right(tails_val, val)
-        if i == len(tails_val):
-            tails_val.append(val)
-            tails_pos.append(pos)
-        else:
-            tails_val[i] = val
-            tails_pos[i] = pos
-        if i > 0:
-            parent[pos] = tails_pos[i - 1]
-
-    valid: set[int] = set()
-    cur = tails_pos[-1]
-    while cur != -1:
-        valid.add(seq[cur][0])
-        cur = parent[cur]
-    return valid
+_valid_monotonic_indices = valid_monotonic_indices
 
 
 def _is_anomaly_node(
@@ -653,6 +633,140 @@ class GlmLlmBackend:
                 )
             )
         return polished
+
+    def repair_anomalous_nodes(
+        self,
+        nodes: Sequence[TocNode],
+        *,
+        total_pages: int,
+        hint: str = "",
+    ) -> list[TocNode]:
+        """Send ONLY non-monotonic / out-of-range TOC rows plus +-2 valid neighbors to LLM for surgical repair."""
+        if not nodes or total_pages < 1:
+            return list(nodes)
+
+        valid_indices = valid_monotonic_indices(nodes, total_pages)
+        anchors = sorted(valid_indices)
+        bad_indices = [
+            idx
+            for idx, n in enumerate(nodes)
+            if not n.is_roman and not n.is_absolute and (n.book_page is None or idx not in valid_indices)
+        ]
+        if not bad_indices:
+            return list(nodes)
+
+        bounds_by_idx: dict[int, tuple[int, int]] = {}
+        selected: set[int] = set(bad_indices)
+        for idx in bad_indices:
+            pos = bisect_right(anchors, idx)
+            lo = nodes[anchors[pos - 1]].book_page if pos > 0 else 1
+            hi = nodes[anchors[pos]].book_page if pos < len(anchors) else total_pages
+            assert lo is not None and hi is not None
+            bounds_by_idx[idx] = (max(1, lo), min(total_pages, hi))
+            for k in range(max(0, pos - 2), pos):
+                selected.add(anchors[k])
+            for k in range(pos, min(len(anchors), pos + 2)):
+                selected.add(anchors[k])
+
+        rows: list[str] = []
+        for idx in sorted(selected):
+            n = nodes[idx]
+            pg_str = str(n.book_page) if n.book_page is not None else ""
+            if idx in valid_indices:
+                rows.append(f"OK {idx}|{n.level}|{pg_str}|{n.title}")
+            else:
+                lo, hi = bounds_by_idx[idx]
+                rows.append(f"FIX {idx}|{n.level}|{pg_str}|{n.title} [{lo}..{hi}]")
+
+        user_content = (
+            f"total_pages={total_pages}\n"
+            + (f"hint={hint}\n" if hint else "")
+            + "\n".join(rows)
+        )
+        parsed = self._call_with_optional_fallback(
+            system_prompt=_ANOMALY_REPAIR_SYSTEM_PROMPT,
+            user_content=user_content,
+            max_tokens=2048,
+        )
+
+        raw_patches = parsed.get("p")
+        if not isinstance(raw_patches, list):
+            return list(nodes)
+
+        bad_set = set(bad_indices)
+        patch_by_id: dict[int, tuple[int | None, str]] = {}
+        for row in raw_patches:
+            if not isinstance(row, list) or len(row) < 2:
+                continue
+            rid = _parse_strict_int(row[0])
+            if rid is None or rid not in bad_set:
+                continue
+            cand_bp = _parse_strict_int(row[1])
+            cand_title = str(row[2]).strip() if len(row) >= 3 and row[2] is not None else ""
+            patch_by_id[rid] = (cand_bp, cand_title)
+
+        repaired: list[TocNode] = []
+        last_bp = 1
+        for idx, orig in enumerate(nodes):
+            if idx in valid_indices:
+                repaired.append(
+                    TocNode(
+                        level=orig.level,
+                        title=orig.title,
+                        book_page=orig.book_page,
+                        pdf_page=orig.pdf_page,
+                        pdf_end=orig.pdf_end,
+                        is_absolute=orig.is_absolute,
+                        is_roman=orig.is_roman,
+                        roman_label=orig.roman_label,
+                        source_page=orig.source_page,
+                    )
+                )
+                if orig.book_page is not None:
+                    last_bp = orig.book_page
+                continue
+
+            upd = patch_by_id.get(idx)
+            if upd is None:
+                repaired.append(
+                    TocNode(
+                        level=orig.level,
+                        title=orig.title,
+                        book_page=orig.book_page,
+                        pdf_page=orig.pdf_page,
+                        pdf_end=orig.pdf_end,
+                        is_absolute=orig.is_absolute,
+                        is_roman=orig.is_roman,
+                        roman_label=orig.roman_label,
+                        source_page=orig.source_page,
+                    )
+                )
+                continue
+
+            cand_bp, cand_title = upd
+            anchor_lo, anchor_hi = bounds_by_idx[idx]
+            eff_lo = max(anchor_lo, last_bp) if anchor_lo <= last_bp <= anchor_hi else anchor_lo
+            new_bp = orig.book_page
+            if cand_bp is not None and eff_lo <= cand_bp <= anchor_hi and 1 <= cand_bp <= total_pages:
+                new_bp = cand_bp
+                last_bp = cand_bp
+
+            page_unchanged = new_bp == orig.book_page
+            final_title = cand_title if (cand_title and not page_unchanged) else orig.title
+            repaired.append(
+                TocNode(
+                    level=orig.level,
+                    title=final_title,
+                    book_page=new_bp,
+                    pdf_page=orig.pdf_page if page_unchanged else 0,
+                    pdf_end=orig.pdf_end if page_unchanged else 0,
+                    is_absolute=orig.is_absolute,
+                    is_roman=orig.is_roman,
+                    roman_label=orig.roman_label,
+                    source_page=orig.source_page,
+                )
+            )
+        return repaired
 
 
 OpenAICompatLlmBackend = GlmLlmBackend

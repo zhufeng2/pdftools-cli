@@ -492,3 +492,88 @@ def test_llm_refine_truncation_fails_fast_records_usage_and_qwen_auto_inferred(
 
     assert calls == [8192]
     assert backend.last_usage["total_tokens"] == 11692
+
+
+def test_winrt_words_to_line_boxes_glues_split_digits() -> None:
+    from core.backends.windows_ocr import _words_to_line_boxes
+
+    lines_data = [
+        {
+            "text": "12.2 实数舒尔 4 75",
+            "words": [
+                {"t": "12", "x": 100.0, "y": 200.0, "w": 22.0, "h": 24.0},
+                {"t": ".", "x": 124.0, "y": 200.0, "w": 6.0, "h": 24.0},
+                {"t": "2", "x": 132.0, "y": 200.0, "w": 12.0, "h": 24.0},
+                {"t": "实", "x": 160.0, "y": 200.0, "w": 24.0, "h": 24.0},
+                {"t": "数", "x": 185.0, "y": 200.0, "w": 24.0, "h": 24.0},
+                {"t": "舒", "x": 210.0, "y": 200.0, "w": 24.0, "h": 24.0},
+                {"t": "尔", "x": 235.0, "y": 200.0, "w": 24.0, "h": 24.0},
+                # Tight split page number '4' + '75' (gap=4px <= 0.42*24=10.08px)
+                {"t": "4", "x": 850.0, "y": 200.0, "w": 12.0, "h": 24.0},
+                {"t": "75", "x": 866.0, "y": 200.0, "w": 24.0, "h": 24.0},
+            ],
+        }
+    ]
+    boxes = _words_to_line_boxes(lines_data, page_num=15, img_w=1000.0, img_h=1400.0, actual_y_max=1.0)
+    assert len(boxes) == 2
+    assert boxes[0].text == "12.2 实数舒尔"
+    assert boxes[1].text == "475"
+
+
+def test_llm_repair_anomalous_nodes_sends_only_window_and_enforces_bounds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sent_contents: list[str] = []
+
+    class _RepairResp:
+        status_code = 200
+        text = ""
+
+        def json(self) -> dict[str, Any]:
+            # Valid repair for idx 4 (8->3: 281->231) and idx 6 (split 4+65->465),
+            # plus an illegal attempt to tamper valid OK anchor idx 3 and out-of-bounds idx 5.
+            return {
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {
+                            "content": '{"p":[[3,999,"TAMPER"],[4,231,""],[5,999,""],[6,465,"12.1 幂迭代方法"]]}'
+                        },
+                    }
+                ],
+                "usage": {"prompt_tokens": 210, "completion_tokens": 45, "total_tokens": 255},
+            }
+
+    def _fake_post(url: str, headers: dict, json: dict, timeout: tuple[float, float]):  # noqa: A002
+        del url, headers, timeout
+        sent_contents.append(json["messages"][1]["content"])
+        return _RepairResp()
+
+    monkeypatch.setattr("requests.post", _fake_post)
+    nodes = [
+        TocNode(level=1, title="第0章 远离异常", book_page=1, pdf_page=20),
+        TocNode(level=1, title="第1章 远离异常", book_page=20, pdf_page=39),
+        TocNode(level=1, title="第4章 锚点前2", book_page=200, pdf_page=219),
+        TocNode(level=1, title="第5章 锚点前1", book_page=225, pdf_page=244),
+        TocNode(level=2, title="5.2 OCR误识3为8", book_page=281, pdf_page=300),  # anomaly in [225..240]
+        TocNode(level=2, title="5.3 锚点后1", book_page=240, pdf_page=259),
+        TocNode(level=2, title="12.1 幂迭代方法 · 4", book_page=65, pdf_page=84),  # anomaly in [240..470]
+        TocNode(level=2, title="12.2 锚点后2", book_page=470, pdf_page=489),
+    ]
+
+    backend = GlmLlmBackend(api_key="sk-test", model="qwen3.8-flash")
+    out = backend.repair_anomalous_nodes(nodes, total_pages=597)
+
+    assert len(sent_contents) == 1
+    # Distant valid nodes (idx 0, 1) must NOT be sent to save tokens
+    assert "第0章 远离异常" not in sent_contents[0]
+    assert "第1章 远离异常" not in sent_contents[0]
+    assert "FIX 4|" in sent_contents[0] and "[225..240]" in sent_contents[0]
+    assert "FIX 6|" in sent_contents[0] and "[240..470]" in sent_contents[0]
+
+    # Valid anchor idx 3 untouched; idx 4 & 6 cleanly repaired
+    assert out[3].book_page == 225 and out[3].title == "第5章 锚点前1"
+    assert out[4].book_page == 231 and out[4].pdf_page == 0
+    assert out[5].book_page == 240
+    assert out[6].book_page == 465 and out[6].title == "12.1 幂迭代方法" and out[6].pdf_page == 0
+    assert backend.last_usage["total_tokens"] == 255

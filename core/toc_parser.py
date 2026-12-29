@@ -1,6 +1,7 @@
 """2D geometric + rule-based Table-of-Contents parser and formatter."""
 from __future__ import annotations
 
+from bisect import bisect_right
 import re
 from dataclasses import dataclass
 from typing import Sequence
@@ -782,6 +783,37 @@ def parse_toc_boxes(pages_boxes: dict[int, list[LineBox]]) -> list[TocNode]:
         )
 
     return nodes
+
+
+def valid_monotonic_indices(nodes: Sequence[TocNode], total_pages: int) -> set[int]:
+    """Compute indices of non-Roman/non-absolute nodes forming a longest non-decreasing valid book_page chain."""
+    seq: list[tuple[int, int]] = []
+    for idx, n in enumerate(nodes):
+        if not n.is_roman and not n.is_absolute and n.book_page is not None and 1 <= n.book_page <= total_pages:
+            seq.append((idx, n.book_page))
+    if not seq:
+        return set()
+
+    tails_val: list[int] = []
+    tails_pos: list[int] = []
+    parent = [-1] * len(seq)
+    for pos, (_, val) in enumerate(seq):
+        i = bisect_right(tails_val, val)
+        if i == len(tails_val):
+            tails_val.append(val)
+            tails_pos.append(pos)
+        else:
+            tails_val[i] = val
+            tails_pos[i] = pos
+        if i > 0:
+            parent[pos] = tails_pos[i - 1]
+
+    valid: set[int] = set()
+    cur = tails_pos[-1]
+    while cur != -1:
+        valid.add(seq[cur][0])
+        cur = parent[cur]
+    return valid
 
 
 def normalize_toc_levels(nodes: Sequence[TocNode]) -> int:

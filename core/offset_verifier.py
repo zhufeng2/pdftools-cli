@@ -12,7 +12,7 @@ import pymupdf
 from core.backends.base import OcrBackend
 from core.models import LineBox, OffsetResult, TocNode, VerifyReport
 from core.pdf_engine import get_pages_lines
-from core.toc_parser import compute_page_spans, normalize_toc_levels
+from core.toc_parser import compute_page_spans, normalize_toc_levels, valid_monotonic_indices
 
 _CN_NUM = r"[零一二三四五六七八九十百千\d]+"
 _PREFIX_STRIP_RE = re.compile(
@@ -45,23 +45,91 @@ def _extract_core_and_prefix(title: str) -> tuple[str, str]:
     return _normalize_text(core or t), _normalize_text(prefix)
 
 
+def _group_heading_lines(boxes: Sequence[LineBox]) -> list[tuple[float, str]]:
+    """Group LineBoxes on the same horizontal baseline into (y_top, text) tuples."""
+    ordered = sorted((b for b in boxes if b.text.strip()), key=lambda b: (b.y_center, b.x))
+    rows: list[list[LineBox]] = []
+    for box in ordered:
+        placed = False
+        for row in reversed(rows[-4:]):
+            row_yc = sum(r.y_center for r in row) / len(row)
+            row_h = max(0.008, sum(r.h for r in row) / len(row))
+            tol = max(0.007, 0.55 * min(max(box.h, 0.008), row_h))
+            if abs(box.y_center - row_yc) <= tol:
+                row.append(box)
+                placed = True
+                break
+        if not placed:
+            rows.append([box])
+    out: list[tuple[float, str]] = []
+    for row in rows:
+        row.sort(key=lambda b: b.x)
+        out.append((min(b.y for b in row), " ".join(b.text.strip() for b in row)))
+    out.sort(key=lambda item: item[0])
+    return out
+
+
+def _score_text_window(
+    core: str,
+    core_compact: str,
+    prefix: str,
+    win_text: str,
+    prev_line_compact: str = "",
+) -> float:
+    """Compute heading similarity against a single 1-line or 2-line candidate window."""
+    win_compact = win_text.replace(" ", "")
+    if not win_compact:
+        return 0.0
+
+    is_cjk = bool(_CJK_CHAR_RE.search(core_compact))
+    min_exact_len = 3 if is_cjk else 5
+    score = 0.0
+
+    if len(core_compact) >= min_exact_len and core_compact in win_compact:
+        score = 0.92
+    elif is_cjk:
+        cjk_chars = _CJK_CHAR_RE.findall(core_compact)
+        if cjk_chars:
+            if len(cjk_chars) >= 2:
+                bigrams = [cjk_chars[i] + cjk_chars[i + 1] for i in range(len(cjk_chars) - 1)]
+                hits = sum(1 for bg in bigrams if bg in win_compact)
+                bg_score = hits / len(bigrams)
+            else:
+                bg_score = 0.0
+            score = bg_score * 0.90
+            # Only allow single-char CJK matching on very short 1-2 char titles or short heading lines
+            # that already share bigrams; never run bag-of-single-chars across full body prose.
+            if len(cjk_chars) <= 2 and len(win_compact) <= 24:
+                char_hits = sum(1 for ch in set(cjk_chars) if ch in win_compact)
+                score = max(score, (char_hits / len(set(cjk_chars))) * 0.65)
+            elif bg_score >= 0.35 and len(win_compact) <= max(24, len(core_compact) * 2 + 6):
+                char_hits = sum(1 for ch in set(cjk_chars) if ch in win_compact)
+                score = max(score, (char_hits / len(set(cjk_chars))) * 0.68)
+    else:
+        words = [w for w in _LATIN_WORD_RE.findall(core) if w not in _STOPWORDS]
+        if not words:
+            words = _LATIN_WORD_RE.findall(core)
+        if words:
+            win_words = set(_LATIN_WORD_RE.findall(win_text))
+            hits = sum(1 for w in words if w in win_words or w in win_compact)
+            score = (hits / len(words)) * 0.88
+
+    if prefix and score >= 0.40:
+        pref_compact = prefix.replace(" ", "")
+        if pref_compact and (pref_compact in win_compact or pref_compact in prev_line_compact):
+            score = min(1.0, score + 0.12)
+
+    return score
+
+
 def heading_match_score(
     anchor_title: str,
     page_boxes: Sequence[LineBox],
     *,
     expected_book_page: int | None = None,
 ) -> float:
-    """Compute [0, 1] similarity between a TOC heading and the upper-half text of a PDF page."""
+    """Compute [0, 1] similarity between a TOC heading and candidate heading lines in the upper half of a PDF page."""
     if not page_boxes:
-        return 0.0
-
-    upper_lines = [b for b in page_boxes if b.y <= 0.58]
-    if not upper_lines:
-        upper_lines = list(page_boxes)
-
-    page_text = _normalize_text(" ".join(b.text for b in upper_lines))
-    page_compact = page_text.replace(" ", "")
-    if not page_compact:
         return 0.0
 
     core, prefix = _extract_core_and_prefix(anchor_title)
@@ -69,67 +137,87 @@ def heading_match_score(
     if not core_compact:
         return 0.0
 
-    score = 0.0
+    upper_boxes = [b for b in page_boxes if b.y <= 0.60]
+    if not upper_boxes:
+        upper_boxes = list(page_boxes)
 
-    # 1. Exact compact substring containment (very strong signal for both CN and EN)
-    is_cjk = bool(_CJK_CHAR_RE.search(core_compact))
-    min_exact_len = 3 if is_cjk else 5
-    if len(core_compact) >= min_exact_len and core_compact in page_compact:
-        score = 0.92
-    else:
-        # 2. Token/character containment
-        if is_cjk:
-            cjk_chars = _CJK_CHAR_RE.findall(core_compact)
-            if cjk_chars:
-                # Bigram containment for Chinese titles resists single-char OCR typos
-                if len(cjk_chars) >= 2:
-                    bigrams = [cjk_chars[i] + cjk_chars[i + 1] for i in range(len(cjk_chars) - 1)]
-                    hits = sum(1 for bg in bigrams if bg in page_compact)
-                    bg_score = hits / len(bigrams)
-                else:
-                    bg_score = 0.0
-                char_hits = sum(1 for ch in set(cjk_chars) if ch in page_compact)
-                char_score = char_hits / len(set(cjk_chars))
-                score = max(bg_score * 0.90, char_score * 0.72)
-        else:
-            words = [w for w in _LATIN_WORD_RE.findall(core) if w not in _STOPWORDS]
-            if not words:
-                words = _LATIN_WORD_RE.findall(core)
-            if words:
-                page_words = set(_LATIN_WORD_RE.findall(page_text))
-                hits = sum(1 for w in words if w in page_words or w in page_compact)
-                score = (hits / len(words)) * 0.88
+    grouped = _group_heading_lines(upper_boxes)
+    if not grouped:
+        return 0.0
 
-    # 3. Bonus for matching section/chapter number prefix in top region
-    if prefix and score >= 0.35:
-        pref_compact = prefix.replace(" ", "")
-        if pref_compact and pref_compact in page_compact:
-            score = min(1.0, score + 0.12)
+    # Separate body heading zone (y >= 0.075) from running-header band (y < 0.075)
+    body_lines = [(y, _normalize_text(txt)) for y, txt in grouped if y >= 0.075]
+    header_lines = [(y, _normalize_text(txt)) for y, txt in grouped if y < 0.075]
+    if not body_lines:
+        # Fallback if a cropped/minimal page only contains lines near y < 0.075
+        body_lines = header_lines
+        header_lines = []
 
-    # 4. Minor bonus if expected printed page number appears in page header/footer
-    if expected_book_page is not None and score >= 0.35:
+    def _best_in_lines(lines: list[tuple[float, str]]) -> float:
+        best = 0.0
+        for i, (_, line_txt) in enumerate(lines):
+            prev_compact = lines[i - 1][1].replace(" ", "") if i > 0 else ""
+            s1 = _score_text_window(core, core_compact, prefix, line_txt, prev_compact)
+            if s1 > best:
+                best = s1
+            if i + 1 < len(lines):
+                two_txt = f"{line_txt} {lines[i + 1][1]}".strip()
+                s2 = _score_text_window(core, core_compact, prefix, two_txt, prev_compact)
+                if s2 > best:
+                    best = s2
+        return best
+
+    body_score = _best_in_lines(body_lines)
+    # Running headers repeat on every page of a chapter; cap them below the 0.55 vote threshold
+    # unless corroborated by the exact expected printed page number on this page.
+    header_score = min(0.46, _best_in_lines(header_lines)) if header_lines else 0.0
+
+    has_expected_page_num = False
+    if expected_book_page is not None:
         bp_str = str(expected_book_page)
         for b in page_boxes:
             if (b.y < 0.12 or b.y > 0.85) and re.search(rf"\b{re.escape(bp_str)}\b", b.text):
-                score = min(1.0, score + 0.08)
+                has_expected_page_num = True
                 break
+
+    score = body_score
+    if body_score >= 0.35 and has_expected_page_num:
+        score = min(1.0, body_score + 0.08)
+
+    if header_score >= 0.40:
+        hdr_total = header_score + (0.14 if has_expected_page_num else 0.0)
+        score = max(score, hdr_total)
 
     return round(score, 4)
 
 
-def _select_anchors(nodes: Sequence[TocNode], max_anchors: int = 8) -> tuple[list[TocNode], list[TocNode]]:
-    """Select (early_anchors, spread_anchors) from Arabic body TOC entries."""
+def _select_anchors(
+    nodes: Sequence[TocNode],
+    max_anchors: int = 8,
+    *,
+    total_pages: int | None = None,
+) -> tuple[list[TocNode], list[TocNode]]:
+    """Select (early_anchors, spread_anchors) from clean monotonic Arabic body TOC entries."""
+    valid_idx = valid_monotonic_indices(nodes, total_pages) if total_pages and total_pages > 0 else set()
+    use_valid_filter = len(valid_idx) >= 2
+
     eligible = [
         n
-        for n in nodes
+        for idx, n in enumerate(nodes)
         if not n.is_roman
         and not n.is_absolute
         and n.book_page is not None
         and n.book_page >= 1
+        and (not use_valid_filter or idx in valid_idx)
         and len(_extract_core_and_prefix(n.title)[0]) >= 3
     ]
     if not eligible:
         return [], []
+
+    # Avoid giant OCR-merged multi-entry lines when cleaner titles exist
+    clean_len = [n for n in eligible if len(n.title) <= 85]
+    if len(clean_len) >= 4:
+        eligible = clean_len
 
     # Prefer level 1 & 2 headings (chapter/section openings appear cleanly in page upper half)
     l12 = [n for n in eligible if n.level <= 2]
@@ -169,9 +257,10 @@ def auto_detect_offset(
     total_pages: int,
     ocr_backend: OcrBackend | None = None,
     cached_boxes: dict[int, list[LineBox]] | None = None,
+    update_cache: bool = False,
 ) -> OffsetResult:
     """Detect body page offset (pdf_page = book_page + offset) via 2-phase multi-anchor consensus voting."""
-    early_anchors, spread_anchors = _select_anchors(nodes, max_anchors=8)
+    early_anchors, spread_anchors = _select_anchors(nodes, max_anchors=8, total_pages=total_pages)
     all_anchors = early_anchors + spread_anchors
     if not all_anchors:
         return OffsetResult(offset=0, total_anchors=0, confidence="low", method="none")
@@ -190,6 +279,8 @@ def auto_detect_offset(
             y_max=0.55,
         )
         page_cache.update(fetched)
+        if update_cache and cached_boxes is not None:
+            cached_boxes.update(fetched)
 
     # Phase 1: Narrow window discovery right after TOC pages: [toc_end + 1 .. min(total, toc_end + 30)]
     win_start = max(1, toc_end + 1)

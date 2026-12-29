@@ -158,8 +158,31 @@ def _words_to_line_boxes(
             else:
                 segments[-1].append(word)
 
+        tight_digit_gap = max(1.5, med_h * 0.42)
         for seg in segments:
-            raw_text = " ".join(str(w["t"]).strip() for w in seg if str(w["t"]).strip())
+            parts: list[str] = []
+            prev_word: dict[str, Any] | None = None
+            for w in seg:
+                tok = str(w["t"]).strip()
+                if not tok:
+                    continue
+                if prev_word is None:
+                    parts.append(tok)
+                else:
+                    w_gap = float(w["x"]) - (float(prev_word["x"]) + float(prev_word["w"]))
+                    prev_tok = parts[-1]
+                    # Glue split numeric tokens (e.g. '4' + '65' -> '465', '1.' + '2' -> '1.2') when kerning-tight
+                    is_tight_num = w_gap <= tight_digit_gap and (
+                        (prev_tok[-1].isdigit() and tok[0].isdigit())
+                        or (prev_tok[-1].isdigit() and tok[0] in ".．")
+                        or (prev_tok[-1] in ".．" and tok[0].isdigit())
+                    )
+                    if is_tight_num:
+                        parts[-1] = prev_tok + tok
+                    else:
+                        parts.append(tok)
+                prev_word = w
+            raw_text = " ".join(parts)
             cleaned = _clean_winrt_text(raw_text)
             if not cleaned:
                 continue

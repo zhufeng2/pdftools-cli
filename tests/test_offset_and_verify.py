@@ -134,3 +134,27 @@ def test_verify_toc_catches_ocr_digit_spike() -> None:
     assert len(report.monotonicity_issues) == 1
     assert report.monotonicity_issues[0]["kind"] == "ocr_spike_high"
     assert report.monotonicity_issues[0]["index"] == 1
+
+
+def test_heading_match_rejects_running_header_and_body_prose_bag_of_chars() -> None:
+    """Running headers (y<0.075) without matching page num and scattered body prose must NOT pass 0.55."""
+    # Dense unrelated numerical-analysis prose sharing many common single CJK characters across lines
+    prose_page = [
+        LineBox("第2章 方程组", 0.40, 0.04, 0.20, 0.015, page=22),  # running header
+        LineBox("在数值计算中为使其有足够效用常需拆分各种求解步骤", 0.12, 0.18, 0.75, 0.02, page=22),
+        LineBox("下面讨论不同矩阵算法的返回迭代过程及有效数字的表示", 0.12, 0.24, 0.75, 0.02, page=22),
+        LineBox("对于机器处理浮点运算时产生的加法误差进行初步估计", 0.12, 0.30, 0.75, 0.02, page=22),
+    ]
+    # Wrong-page running header without matching expected_book_page -> capped below 0.55
+    assert heading_match_score("第2章 方程组", prose_page, expected_book_page=60) < 0.55
+    # Scattered CJK characters across unrelated prose must NOT score >= 0.55
+    assert heading_match_score("2.2.2 使用 LU 分解回代", prose_page, expected_book_page=3) < 0.55
+    assert heading_match_score("0.3.2 机器表示 0.3.3 浮点数加法", prose_page, expected_book_page=4) < 0.55
+
+    # Genuine chapter heading in body zone (y=0.14) must still score high
+    real_page = [
+        LineBox("第2章 方程组", 0.40, 0.04, 0.20, 0.015, page=79),
+        LineBox("2.2.2 使用 LU 分解回代", 0.12, 0.16, 0.45, 0.025, page=79),
+        LineBox("60", 0.88, 0.04, 0.03, 0.015, page=79),
+    ]
+    assert heading_match_score("2.2.2 使用 LU 分解回代", real_page, expected_book_page=60) >= 0.90
