@@ -12,6 +12,7 @@ import tempfile
 from pathlib import Path
 from typing import Any, Sequence
 
+from core.backends.registry import list_ocr_capabilities
 from core.config import (
     CONFIG_PATH,
     PROVIDER_PRESETS,
@@ -202,6 +203,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_auto.add_argument("--offset", type=int, default=None, help="Manual page offset (pdf_page = book_page + offset)")
     p_auto.add_argument("--toc-pages", default=None, help="Explicit 1-based TOC page range, e.g. 7-15")
     p_auto.add_argument(
+        "--ocr",
+        choices=("auto", "apple", "winrt"),
+        default=None,
+        help="OS-native local OCR backend for scanned PDFs (default: auto; macOS=apple, Windows=winrt)",
+    )
+    p_auto.add_argument(
         "--llm",
         choices=("off", "polish", "polish-scanned", "auto", "always", "never"),
         default=None,
@@ -258,6 +265,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_read.add_argument("pdf", help="Path to PDF file")
     p_read.add_argument("--section", required=True, help="Section number or title keyword (e.g. '2.1.6')")
     p_read.add_argument("--max-pages", type=int, default=10, help="Maximum pages to extract (default: 10)")
+    p_read.add_argument(
+        "--ocr",
+        choices=("auto", "apple", "winrt"),
+        default=None,
+        help="OS-native local OCR backend for scanned PDFs (default: auto)",
+    )
     p_read.add_argument("--json", action="store_true", help="Emit compact JSON summary")
 
     # split
@@ -319,6 +332,7 @@ def main(argv: Sequence[str] | None = None, *, service: PdfTocService | None = N
                 output_path=args.output,
                 offset=args.offset,
                 toc_pages=toc_range,
+                ocr_backend=args.ocr,
                 llm_mode=args.llm,
                 llm_provider=args.llm_provider,
                 llm_model=args.llm_model,
@@ -344,7 +358,12 @@ def main(argv: Sequence[str] | None = None, *, service: PdfTocService | None = N
             return 0
 
         if args.command == "read":
-            data = svc.read(args.pdf, section=args.section, max_pages=args.max_pages)
+            data = svc.read(
+                args.pdf,
+                section=args.section,
+                max_pages=args.max_pages,
+                ocr_backend=args.ocr,
+            )
             _emit(data, as_json=args.json, human_fn=_print_read)
             return 0
 
@@ -409,22 +428,25 @@ def main(argv: Sequence[str] | None = None, *, service: PdfTocService | None = N
                 def_mode = get_default_llm_mode(default="off")
                 def_prov = infer_llm_provider()
                 def_model = get_llm_model(provider=def_prov)
+                ocr_info = list_ocr_capabilities()
                 payload = {
                     "config_path": str(CONFIG_PATH),
                     "default_llm_mode": def_mode,
                     "default_provider": def_prov,
                     "default_model": def_model,
                     "configured": status,
+                    "ocr": ocr_info,
                 }
-                _emit(
-                    payload,
-                    as_json=args.json,
-                    human_fn=lambda d: print(
+                def _print_cfg(d: dict[str, Any]) -> None:
+                    ocr_d = d["ocr"]
+                    mode_tag = f" ({ocr_d['active_mode']})" if ocr_d.get("active_mode") else ""
+                    print(
                         f"Config ({d['config_path']}): "
                         f"mode={d['default_llm_mode']}, provider={d['default_provider']} ({d['default_model']}) | "
+                        f"ocr={ocr_d.get('active_backend') or 'none'}{mode_tag} | "
                         + ", ".join(f"{k}={'set' if v else 'unset'}" for k, v in d["configured"].items())
-                    ),
-                )
+                    )
+                _emit(payload, as_json=args.json, human_fn=_print_cfg)
                 return 0
 
         parser.error(f"Unknown command: {args.command}")

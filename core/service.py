@@ -108,10 +108,13 @@ class PdfTocService:
         self._ocr_backend = ocr_backend
         self._llm_backend = llm_backend
 
-    def _get_ocr(self) -> OcrBackend:
-        if self._ocr_backend is None:
+    def _get_ocr(self, *, preferred: str | None = None) -> OcrBackend:
+        if self._ocr_backend is not None and preferred is None:
+            return self._ocr_backend
+        if preferred is None:
             self._ocr_backend = get_default_ocr_backend()
-        return self._ocr_backend
+            return self._ocr_backend
+        return get_default_ocr_backend(preferred=preferred)
 
     def _get_llm(
         self,
@@ -189,12 +192,13 @@ class PdfTocService:
         *,
         section: str,
         max_pages: int = 10,
+        ocr_backend: str | None = None,
     ) -> dict[str, Any]:
         """Read text only for pages belonging to a matched outline section."""
         p = _resolve_pdf_path(pdf_path)
         with pymupdf.open(str(p)) as doc:
             native = has_native_text_layer(doc, list(range(1, min(15, len(doc)) + 1)))
-        ocr = None if native else self._get_ocr()
+        ocr = None if native else self._get_ocr(preferred=ocr_backend)
         return read_section_text(p, section, max_pages=max_pages, ocr_backend=ocr)
 
     def split(
@@ -309,6 +313,7 @@ class PdfTocService:
         output_path: str | Path | None = None,
         offset: int | None = None,
         toc_pages: tuple[int, int] | None = None,
+        ocr_backend: str | None = None,
         llm_mode: str | None = None,
         llm_provider: str | None = None,
         llm_model: str | None = None,
@@ -332,7 +337,7 @@ class PdfTocService:
         llm_enabled = raw_llm_mode not in ("off", "never")
         want_polish = raw_llm_mode == "polish" or (raw_llm_mode == "polish-scanned" and is_scanned)
 
-        ocr = self._get_ocr() if is_scanned else None
+        ocr = self._get_ocr(preferred=ocr_backend) if is_scanned else None
         cached_fast_boxes: dict[int, list[LineBox]] = {}
         roman_anchors: dict[int, int] = {}
 

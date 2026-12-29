@@ -1,0 +1,517 @@
+"""Windows 10/11 native OS OCR backend (Windows.Media.Ocr via in-process WinRT or built-in PowerShell 5.1)."""
+from __future__ import annotations
+
+import asyncio
+import importlib.util
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any, Sequence
+
+import pymupdf
+
+from core.models import LineBox
+
+# Clean spurious spaces Windows.Media.Ocr inserts between adjacent CJK characters.
+_CJK_INTER_SPACE_RE = re.compile(r"(?<=[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef])\s+(?=[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef])")
+_CJK_DIGIT_SPACE_RE = re.compile(r"(?<=第)\s+(?=\d)|(?<=\d)\s+(?=[章节篇卷部])")
+
+_POWERSHELL_BATCH_SCRIPT = r"""
+param(
+    [Parameter(Mandatory = $true)]
+    [string]$ManifestPath
+)
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+
+Add-Type -AssemblyName System.Runtime.WindowsRuntime
+$null = [Windows.Storage.StorageFile, Windows.Storage, ContentType = WindowsRuntime]
+$null = [Windows.Storage.FileAccessMode, Windows.Storage, ContentType = WindowsRuntime]
+$null = [Windows.Storage.Streams.IRandomAccessStream, Windows.Storage.Streams, ContentType = WindowsRuntime]
+$null = [Windows.Graphics.Imaging.BitmapDecoder, Windows.Graphics.Imaging, ContentType = WindowsRuntime]
+$null = [Windows.Graphics.Imaging.SoftwareBitmap, Windows.Graphics.Imaging, ContentType = WindowsRuntime]
+$null = [Windows.Globalization.Language, Windows.Globalization, ContentType = WindowsRuntime]
+$null = [Windows.Media.Ocr.OcrEngine, Windows.Media.Ocr, ContentType = WindowsRuntime]
+$null = [Windows.Media.Ocr.OcrResult, Windows.Media.Ocr, ContentType = WindowsRuntime]
+
+$awaiterMethod = [System.WindowsRuntimeSystemExtensions].GetMember('GetAwaiter', 'Method', 'Public,Static') |
+    Where-Object { $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' } |
+    Select-Object -First 1
+
+function Invoke-WinRtAsync {
+    param([object]$AsyncOp, [Type]$ResultType)
+    $gm = $awaiterMethod.MakeGenericMethod($ResultType)
+    $awaiter = $gm.Invoke($null, @($AsyncOp))
+    return $awaiter.GetResult()
+}
+
+$manifest = Get-Content -LiteralPath $ManifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
+$ocrEngine = $null
+if ($manifest.languages) {
+    foreach ($tag in $manifest.languages) {
+        try {
+            $lang = [Windows.Globalization.Language]::new([string]$tag)
+            if ([Windows.Media.Ocr.OcrEngine]::IsLanguageSupported($lang)) {
+                $ocrEngine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($lang)
+                if ($null -ne $ocrEngine) { break }
+            }
+        } catch {}
+    }
+}
+if ($null -eq $ocrEngine) {
+    $ocrEngine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
+}
+if ($null -eq $ocrEngine) {
+    $avail = [Windows.Media.Ocr.OcrEngine]::AvailableRecognizerLanguages
+    if ($avail -and $avail.Count -gt 0) {
+        $ocrEngine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($avail[0])
+    }
+}
+if ($null -eq $ocrEngine) {
+    throw "No Windows.Media.Ocr language pack is installed. Install an OCR language pack in Windows Settings."
+}
+
+$pagesOut = @{}
+foreach ($item in $manifest.pages) {
+    $sf = Invoke-WinRtAsync ([Windows.Storage.StorageFile]::GetFileFromPathAsync([string]$item.path)) ([Windows.Storage.StorageFile])
+    $stream = Invoke-WinRtAsync ($sf.OpenAsync([Windows.Storage.FileAccessMode]::Read)) ([Windows.Storage.Streams.IRandomAccessStream])
+    try {
+        $decoder = Invoke-WinRtAsync ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
+        $bitmap = Invoke-WinRtAsync ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
+        $res = Invoke-WinRtAsync ($ocrEngine.RecognizeAsync($bitmap)) ([Windows.Media.Ocr.OcrResult])
+        $linesOut = @()
+        foreach ($line in $res.Lines) {
+            $wordsOut = @()
+            foreach ($w in $line.Words) {
+                $r = $w.BoundingRect
+                $wordsOut += @{
+                    t = [string]$w.Text
+                    x = [double]$r.X
+                    y = [double]$r.Y
+                    w = [double]$r.Width
+                    h = [double]$r.Height
+                }
+            }
+            $linesOut += @{
+                text = [string]$line.Text
+                words = $wordsOut
+            }
+        }
+        $pagesOut[[string]$item.page] = $linesOut
+    } finally {
+        if ($stream -is [System.IDisposable]) { $stream.Dispose() }
+    }
+}
+
+$payload = @{ pages = $pagesOut }
+Write-Output ($payload | ConvertTo-Json -Compress -Depth 7)
+"""
+
+
+def _clean_winrt_text(text: str) -> str:
+    """Remove spurious inter-character spaces WinRT OCR inserts in CJK lines."""
+    s = " ".join(text.strip().split())
+    if not s:
+        return ""
+    s = _CJK_INTER_SPACE_RE.sub("", s)
+    s = _CJK_DIGIT_SPACE_RE.sub("", s)
+    s = re.sub(r"(第[\d零一二三四五六七八九十百千]+[章节篇卷部])(?=[\u4e00-\u9fffA-Za-z])", r"\1 ", s)
+    return s.strip()
+
+
+def _words_to_line_boxes(
+    lines_data: Sequence[dict[str, Any]],
+    *,
+    page_num: int,
+    img_w: float,
+    img_h: float,
+    actual_y_max: float,
+) -> list[LineBox]:
+    """Convert WinRT OcrLine/OcrWord rects into normalized LineBoxes, splitting wide column gutters."""
+    boxes: list[LineBox] = []
+    safe_w = max(1.0, float(img_w))
+    safe_h = max(1.0, float(img_h))
+
+    for line in lines_data:
+        words = list(line.get("words") or [])
+        if not words:
+            continue
+        words.sort(key=lambda w: float(w["x"]))
+
+        heights = sorted(max(1.0, float(w["h"])) for w in words)
+        med_h = heights[len(heights) // 2]
+        # Split into separate boxes when a wide horizontal gutter separates columns or right-aligned page numbers
+        gutter_thresh = max(safe_w * 0.035, med_h * 2.4)
+
+        segments: list[list[dict[str, Any]]] = [[words[0]]]
+        for word in words[1:]:
+            prev = segments[-1][-1]
+            prev_right = float(prev["x"]) + float(prev["w"])
+            gap = float(word["x"]) - prev_right
+            if gap > gutter_thresh:
+                segments.append([word])
+            else:
+                segments[-1].append(word)
+
+        for seg in segments:
+            raw_text = " ".join(str(w["t"]).strip() for w in seg if str(w["t"]).strip())
+            cleaned = _clean_winrt_text(raw_text)
+            if not cleaned:
+                continue
+            min_x = min(float(w["x"]) for w in seg)
+            min_y = min(float(w["y"]) for w in seg)
+            max_x = max(float(w["x"]) + float(w["w"]) for w in seg)
+            max_y = max(float(w["y"]) + float(w["h"]) for w in seg)
+            x0 = max(0.0, min_x / safe_w)
+            x1 = min(1.0, max_x / safe_w)
+            y0 = max(0.0, (min_y / safe_h) * actual_y_max)
+            y1 = min(actual_y_max, (max_y / safe_h) * actual_y_max)
+            boxes.append(
+                LineBox(
+                    text=cleaned,
+                    x=x0,
+                    y=y0,
+                    w=max(0.0, x1 - x0),
+                    h=max(0.0, y1 - y0),
+                    page=page_num,
+                    confidence=0.95,
+                )
+            )
+
+    boxes.sort(key=lambda b: (round(b.y, 3), b.x))
+    return boxes
+
+
+def _compute_render_matrix(
+    page: pymupdf.Page,
+    *,
+    dpi: float,
+    min_dim: float,
+    max_dim: float,
+) -> pymupdf.Matrix:
+    rect = page.rect
+    base_w = max(1.0, float(rect.width))
+    base_h = max(1.0, float(rect.height))
+    scale = dpi / 72.0
+    largest = max(base_w * scale, base_h * scale)
+    if largest < min_dim:
+        scale *= min_dim / largest
+    elif largest > max_dim:
+        scale *= max_dim / largest
+    return pymupdf.Matrix(scale, scale)
+
+
+def _find_powershell5() -> str | None:
+    if sys.platform != "win32":
+        return None
+    sys_root = os.environ.get("SystemRoot", r"C:\Windows")
+    canonical = Path(sys_root) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+    if canonical.is_file():
+        return str(canonical)
+    return shutil.which("powershell.exe") or shutil.which("powershell")
+
+
+def _has_module(dotted_name: str) -> bool:
+    """Safely check if a dotted module exists without raising ModuleNotFoundError on missing parent."""
+    parts = dotted_name.split(".")
+    for i in range(1, len(parts) + 1):
+        sub = ".".join(parts[:i])
+        try:
+            if importlib.util.find_spec(sub) is None:
+                return False
+        except (ModuleNotFoundError, ValueError):
+            return False
+    return True
+
+
+def _detect_winrt_python_flavor() -> str | None:
+    """Return 'winrt' or 'winsdk' if in-process Windows.Media.Ocr Python bindings are installed."""
+    if _has_module("winrt.windows.media.ocr"):
+        return "winrt"
+    if _has_module("winsdk.windows.media.ocr"):
+        return "winsdk"
+    return None
+
+
+class WindowsWinRtOcrBackend:
+    """Zero-model-download Windows 10/11 OS native OCR via Windows.Media.Ocr."""
+
+    name = "windows_winrt"
+
+    def __init__(self, *, prefer_powershell: bool = False) -> None:
+        self._prefer_powershell = prefer_powershell
+
+    def is_available(self) -> bool:
+        if sys.platform != "win32":
+            return False
+        if not self._prefer_powershell and _detect_winrt_python_flavor() is not None:
+            return True
+        return _find_powershell5() is not None
+
+    def describe(self) -> dict[str, Any]:
+        flavor = _detect_winrt_python_flavor()
+        ps = _find_powershell5()
+        mode = None
+        if sys.platform == "win32":
+            if not self._prefer_powershell and flavor:
+                mode = f"in_process:{flavor}"
+            elif ps:
+                mode = "powershell5_batch"
+        return {
+            "name": self.name,
+            "available": mode is not None,
+            "mode": mode,
+            "in_process_binding": flavor,
+            "powershell_available": ps is not None,
+        }
+
+    def _load_winrt_modules(self, flavor: str) -> tuple[Any, Any, Any, Any]:
+        if flavor == "winrt":
+            from winrt.windows.globalization import Language  # type: ignore[import-not-found]
+            from winrt.windows.graphics.imaging import (  # type: ignore[import-not-found]
+                BitmapAlphaMode,
+                BitmapPixelFormat,
+                SoftwareBitmap,
+            )
+            from winrt.windows.media.ocr import OcrEngine  # type: ignore[import-not-found]
+            from winrt.windows.storage.streams import DataWriter  # type: ignore[import-not-found]
+        else:
+            from winsdk.windows.globalization import Language  # type: ignore[import-not-found]
+            from winsdk.windows.graphics.imaging import (  # type: ignore[import-not-found]
+                BitmapAlphaMode,
+                BitmapPixelFormat,
+                SoftwareBitmap,
+            )
+            from winsdk.windows.media.ocr import OcrEngine  # type: ignore[import-not-found]
+            from winsdk.windows.storage.streams import DataWriter  # type: ignore[import-not-found]
+        return OcrEngine, Language, (SoftwareBitmap, BitmapPixelFormat, BitmapAlphaMode), DataWriter
+
+    def _create_winrt_engine(self, ocr_cls: Any, lang_cls: Any, languages: Sequence[str] | None) -> Any:
+        candidates = list(languages) if languages else ["zh-Hans-CN", "zh-Hans", "en-US"]
+        for tag in candidates:
+            try:
+                lang = lang_cls(tag)
+                if ocr_cls.is_language_supported(lang):
+                    eng = ocr_cls.try_create_from_language(lang)
+                    if eng is not None:
+                        return eng
+            except Exception:
+                continue
+        eng = ocr_cls.try_create_from_user_profile_languages()
+        if eng is not None:
+            return eng
+        avail = list(getattr(ocr_cls, "available_recognizer_languages", []) or [])
+        if avail:
+            eng = ocr_cls.try_create_from_language(avail[0])
+            if eng is not None:
+                return eng
+        raise RuntimeError(
+            "Windows.Media.Ocr has no usable language pack installed. "
+            "Install an OCR language pack in Windows Settings -> Time & language -> Language & region."
+        )
+
+    def _ocr_in_process(
+        self,
+        flavor: str,
+        rendered: list[tuple[int, bytes, int, int, float]],
+        *,
+        languages: Sequence[str] | None = None,
+    ) -> dict[int, list[LineBox]]:
+        ocr_cls, lang_cls, (bmp_cls, fmt_enum, alpha_enum), writer_cls = self._load_winrt_modules(flavor)
+        engine = self._create_winrt_engine(ocr_cls, lang_cls, languages)
+
+        rgba_fmt = getattr(fmt_enum, "RGBA8", getattr(fmt_enum, "rgba8", None))
+        bgra_fmt = getattr(fmt_enum, "BGRA8", getattr(fmt_enum, "bgra8", None))
+        straight_alpha = getattr(alpha_enum, "STRAIGHT", getattr(alpha_enum, "straight", None))
+
+        async def _run_batch() -> dict[int, list[LineBox]]:
+            sem = asyncio.Semaphore(4)
+
+            async def _one(page_num: int, rgba_bytes: bytes, w: int, h: int, actual_y: float) -> tuple[int, list[LineBox]]:
+                async with sem:
+                    writer = writer_cls()
+                    writer.write_bytes(rgba_bytes)
+                    buf = writer.detach_buffer()
+                    sbmp = bmp_cls.create_copy_from_buffer(buf, rgba_fmt, w, h, straight_alpha)
+                    if bgra_fmt is not None and bgra_fmt != rgba_fmt:
+                        sbmp = bmp_cls.convert(sbmp, bgra_fmt)
+                    res = await engine.recognize_async(sbmp)
+                    lines_data: list[dict[str, Any]] = []
+                    for line in res.lines:
+                        words_out = []
+                        for word in line.words:
+                            r = word.bounding_rect
+                            words_out.append(
+                                {
+                                    "t": str(word.text),
+                                    "x": float(r.x),
+                                    "y": float(r.y),
+                                    "w": float(r.width),
+                                    "h": float(r.height),
+                                }
+                            )
+                        lines_data.append({"text": str(line.text), "words": words_out})
+                    return page_num, _words_to_line_boxes(
+                        lines_data,
+                        page_num=page_num,
+                        img_w=w,
+                        img_h=h,
+                        actual_y_max=actual_y,
+                    )
+
+            pairs = await asyncio.gather(*(_one(*item) for item in rendered))
+            return dict(pairs)
+
+        try:
+            asyncio.get_running_loop()
+            # Run in a dedicated worker thread if called inside an existing event loop (e.g. FastAPI)
+            import concurrent.futures
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                return pool.submit(asyncio.run, _run_batch()).result()
+        except RuntimeError:
+            return asyncio.run(_run_batch())
+
+    def _ocr_powershell_batch(
+        self,
+        pdf_path: str | Path,
+        unique_pages: list[int],
+        *,
+        dpi: float,
+        min_dim: float,
+        max_dim: float,
+        y_cap: float,
+        languages: Sequence[str] | None = None,
+    ) -> dict[int, list[LineBox]]:
+        ps_exe = _find_powershell5()
+        if not ps_exe:
+            raise RuntimeError("Windows PowerShell 5.1 not found for Windows.Media.Ocr fallback")
+
+        with tempfile.TemporaryDirectory(prefix="pdftools_winocr_") as tmp_dir:
+            tmp_root = Path(tmp_dir)
+            page_meta: dict[int, tuple[int, int, float]] = {}
+            manifest_pages: list[dict[str, Any]] = []
+
+            with pymupdf.open(str(pdf_path)) as doc:
+                total = len(doc)
+                for p in unique_pages:
+                    if p > total:
+                        continue
+                    page = doc[p - 1]
+                    rect = page.rect
+                    mat = _compute_render_matrix(page, dpi=dpi, min_dim=min_dim, max_dim=max_dim)
+                    clip = (
+                        pymupdf.Rect(rect.x0, rect.y0, rect.x1, rect.y0 + rect.height * y_cap)
+                        if y_cap < 0.999
+                        else None
+                    )
+                    pix = page.get_pixmap(matrix=mat, clip=clip, alpha=False)
+                    img_path = tmp_root / f"page_{p}.png"
+                    pix.save(str(img_path))
+                    actual_y = y_cap if clip is not None else 1.0
+                    page_meta[p] = (pix.width, pix.height, actual_y)
+                    manifest_pages.append({"page": p, "path": str(img_path)})
+
+            if not manifest_pages:
+                return {}
+
+            manifest_path = tmp_root / "manifest.json"
+            manifest_path.write_text(
+                json.dumps(
+                    {
+                        "languages": list(languages) if languages else ["zh-Hans-CN", "zh-Hans", "en-US"],
+                        "pages": manifest_pages,
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            script_path = tmp_root / "winrt_ocr.ps1"
+            script_path.write_text(_POWERSHELL_BATCH_SCRIPT, encoding="utf-8")
+
+            cmd = [
+                ps_exe,
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                str(script_path),
+                "-ManifestPath",
+                str(manifest_path),
+            ]
+            proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", check=False)
+            if proc.returncode != 0:
+                raise RuntimeError(
+                    f"Windows.Media.Ocr PowerShell batch failed (exit {proc.returncode}): {proc.stderr.strip()}"
+                )
+
+            payload = json.loads(proc.stdout)
+            raw_pages = payload.get("pages", {})
+            result: dict[int, list[LineBox]] = {}
+            for p, (w, h, actual_y) in page_meta.items():
+                lines_data = raw_pages.get(str(p), [])
+                result[p] = _words_to_line_boxes(
+                    lines_data,
+                    page_num=p,
+                    img_w=w,
+                    img_h=h,
+                    actual_y_max=actual_y,
+                )
+            return result
+
+    def ocr_pages(
+        self,
+        pdf_path: str | Path,
+        pages: Sequence[int],
+        *,
+        fast: bool = False,
+        languages: Sequence[str] | None = None,
+        y_max: float | None = None,
+    ) -> dict[int, list[LineBox]]:
+        unique_pages = sorted({int(p) for p in pages if int(p) >= 1})
+        if not unique_pages:
+            return {}
+
+        dpi = 150.0 if fast else 220.0
+        min_dim = 1400.0 if fast else 2000.0
+        max_dim = 2200.0 if fast else 2800.0
+        y_cap = 1.0 if y_max is None else max(0.05, min(1.0, float(y_max)))
+
+        flavor = None if self._prefer_powershell else _detect_winrt_python_flavor()
+        if flavor is not None:
+            rendered: list[tuple[int, bytes, int, int, float]] = []
+            with pymupdf.open(str(pdf_path)) as doc:
+                total = len(doc)
+                for p in unique_pages:
+                    if p > total:
+                        continue
+                    page = doc[p - 1]
+                    rect = page.rect
+                    mat = _compute_render_matrix(page, dpi=dpi, min_dim=min_dim, max_dim=max_dim)
+                    clip = (
+                        pymupdf.Rect(rect.x0, rect.y0, rect.x1, rect.y0 + rect.height * y_cap)
+                        if y_cap < 0.999
+                        else None
+                    )
+                    pix = page.get_pixmap(matrix=mat, clip=clip, alpha=True)
+                    actual_y = y_cap if clip is not None else 1.0
+                    rendered.append((p, bytes(pix.samples), pix.width, pix.height, actual_y))
+            if not rendered:
+                return {}
+            return self._ocr_in_process(flavor, rendered, languages=languages)
+
+        return self._ocr_powershell_batch(
+            pdf_path,
+            unique_pages,
+            dpi=dpi,
+            min_dim=min_dim,
+            max_dim=max_dim,
+            y_cap=y_cap,
+            languages=languages,
+        )

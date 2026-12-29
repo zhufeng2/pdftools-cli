@@ -88,6 +88,18 @@ def get_max_llm_tokens(default: int = 6000, config_path: Path | None = None) -> 
     return default
 
 
+def get_ocr_backend(default: str = "auto", config_path: Path | None = None) -> str:
+    """Return preferred OS-native local OCR backend ('auto', 'apple', 'winrt')."""
+    env_val = os.environ.get("PDFTOOLS_OCR_BACKEND", "").strip().lower()
+    if env_val:
+        return env_val
+    cfg = load_config(config_path)
+    val = cfg.get("ocr_backend")
+    if isinstance(val, str) and val.strip():
+        return val.strip().lower()
+    return default
+
+
 def infer_llm_provider(
     provider: str | None = None,
     model: str | None = None,

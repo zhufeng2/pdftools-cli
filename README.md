@@ -3,7 +3,7 @@
 **Local-first, Apple-accelerated PDF CLI toolkit for researchers, Zotero libraries, and AI Agents.**
 
 - **In-Place Millisecond Writes**: PyMuPDF `saveIncr()` updates 50–100+ MB PDFs in ~12–75 ms with `/PageLabels` and expanded chapters (`collapse=2`), falling back atomically via `os.replace()` when needed — zero `*_toc.pdf` clutter.
-- **Native-First + Apple Silicon ANE OCR**: Reads native text layers directly; on scanned macOS PDFs, compiles and caches a 57 KB `Vision.framework` Objective-C helper (0 MB extra weights). Plugs into `RapidOCR` on Windows/Linux.
+- **Native-First + Zero-Weight OS-Native OCR**: Reads native text layers directly; on scanned PDFs, uses **0 MB model weights** on both platforms — macOS compiles a 57 KB `Vision.framework` ANE helper, and Windows 10/11 uses built-in **`Windows.Media.Ocr`** (zero-dependency batched PowerShell out of the box, or `< 2 MB` in-process 4x async WinRT bindings). No PyTorch, PaddlePaddle, or ONNX bloat.
 - **Zero-Lock Zotero Integration**: Queries `~/Zotero/zotero.sqlite` read-only (`sqlite3 ?immutable=1`, 0 extra dependencies) while Zotero Desktop is open. Pass `zotero:<key|keyword>` to any subcommand.
 - **Token-Frugal AI Agent CLI**: Every command outputs `--json`; `read --section "2.1.6"` extracts only that subsection's pages on demand, and `split` divides books into chapter PDFs with shifted sub-bookmarks.
 - **Sparse-Diff LLM Compression & Token Confirmation Guard (~¥0.0016/book)**: Offline by default (`--llm off`). Opt-in sparse-diff polishing cuts output tokens by **80%** (`3.8x` faster, ~590 tok / 1.9 s on `qwen3.8-flash`), prompts for manual confirmation whenever estimated input exceeds a configurable threshold (`--max-llm-tokens`, default 6,000; `-y` to auto-approve; `0` for unlimited), locks valid page numbers against tampering, and auto-escalates unusual publisher layouts via a 5-signal quality gate.
@@ -20,10 +20,29 @@ cd pdftools-cli
 python3 -m venv venv
 ./venv/bin/pip install -e .
 
-# Optional: Windows / Linux OCR, Web API, or Dev tests
+# Optional: Windows fast in-process WinRT OCR (< 2 MB, 0 model weights), Web API, or Dev tests
 ./venv/bin/pip install -e '.[windows]'
 ./venv/bin/pip install -e '.[web]'
 ./venv/bin/pip install -e '.[dev]'
+```
+
+### Windows Ultra-Light Native OCR (`Windows.Media.Ocr`)
+
+On **Windows 10/11**, `pdftools-cli` keeps the footprint minimal (0 MB ML model weights — no ONNX/OpenVINO/CUDA runtime downloads):
+
+| Windows Mode | Install Command | Extra Disk | Runtime Behavior |
+| --- | --- | ---: | --- |
+| **In-Process Async WinRT (Recommended)** | `pip install -e ".[windows]"` | **< 2 MB** | Direct PyMuPDF `RGBA8` memory buffer → `Windows.Media.Ocr`, 4x async concurrent, 0 temp files, ~100–200 ms/page |
+| **Zero-Dep Out-of-the-Box** | `pip install -e .` | **0 MB** | Single-process batched Windows PowerShell 5.1 `Windows.Media.Ocr` fallback |
+
+> **Language Packs:** `Windows.Media.Ocr` uses Windows system OCR packs (`Settings → Time & language → Language & region`, or PowerShell `Add-WindowsCapability -Online -Name "Language.OCR~~~zh-CN~0.0.1.0"`).
+
+```powershell
+# Inspect active local OCR backend & mode
+pdftools-cli config show
+
+# Auto-detect TOC and write bookmarks in-place (uses Windows.Media.Ocr on scanned PDFs)
+pdftools-cli auto book.pdf
 ```
 
 ---
@@ -122,7 +141,7 @@ Evaluated on 4 fault-injection cases (real Chinese optics OCR typos + Greek/opti
 core/
 ├── models.py              # LineBox, TocNode, OffsetResult, VerifyReport
 ├── config.py              # ~/.pdftools-cli.json (0600), glm / qwen / openai presets
-├── backends/              # Protocols + apple_vision.py, rapid_ocr.py, glm_llm.py, registry.py
+├── backends/              # Protocols + apple_vision.py, windows_ocr.py, glm_llm.py, registry.py
 ├── toc_parser.py          # Universal 2D geometric parser & compact visual-line builder
 ├── offset_verifier.py     # Multi-anchor consensus offset voting & closed-loop verification
 ├── pdf_engine.py          # PyMuPDF native text, TOC detection, saveIncr/atomic write, split, read, audit

@@ -6,19 +6,24 @@ import sys
 from pathlib import Path
 from typing import Any
 
+import pymupdf
 import pytest
 
 from core.backends.apple_vision import AppleVisionOcrBackend
 from core.backends.base import LlmFallbackBackend, OcrBackend
 from core.backends.glm_llm import GlmLlmBackend, TokenBudgetExceededError
-from core.backends.rapid_ocr import RapidOcrBackend
-from core.backends.registry import get_default_ocr_backend
+from core.backends.registry import get_default_ocr_backend, list_ocr_capabilities
+from core.backends.windows_ocr import (
+    WindowsWinRtOcrBackend,
+    _clean_winrt_text,
+    _words_to_line_boxes,
+)
 from core.models import LineBox, TocNode
 
 
 def test_backends_satisfy_protocols() -> None:
     assert isinstance(AppleVisionOcrBackend(), OcrBackend)
-    assert isinstance(RapidOcrBackend(), OcrBackend)
+    assert isinstance(WindowsWinRtOcrBackend(), OcrBackend)
     assert isinstance(GlmLlmBackend(), LlmFallbackBackend)
 
 
@@ -241,3 +246,88 @@ def test_llm_token_budget_guard_prompts_and_respects_confirmation(monkeypatch: p
     out = approved.polish_toc_nodes(huge_nodes, total_pages=800)
     assert len(out) == len(huge_nodes)
     assert len(seen_prompt) == 1 and seen_prompt[0][0] > 500 and seen_prompt[0][2] == "qwen3.8-flash"
+
+
+def test_windows_winrt_text_cleanup_and_two_column_gutter_split() -> None:
+    assert _clean_winrt_text("第 1 章 光 学 原 理") == "第1章 光学原理"
+    assert _clean_winrt_text("1.2 Wave Optics") == "1.2 Wave Optics"
+
+    # Simulate a WinRT OcrLine where left column + page + right column + page share a y-band
+    lines_data = [
+        {
+            "text": "第 1 章 几何光学 1 第 2 章 波动光学 45",
+            "words": [
+                {"t": "第", "x": 100, "y": 100, "w": 20, "h": 24},
+                {"t": "1", "x": 122, "y": 100, "w": 14, "h": 24},
+                {"t": "章", "x": 138, "y": 100, "w": 20, "h": 24},
+                {"t": "光", "x": 166, "y": 100, "w": 20, "h": 24},
+                {"t": "学", "x": 188, "y": 100, "w": 20, "h": 24},
+                {"t": "1", "x": 450, "y": 100, "w": 14, "h": 24},
+                {"t": "第", "x": 600, "y": 100, "w": 20, "h": 24},
+                {"t": "2", "x": 622, "y": 100, "w": 14, "h": 24},
+                {"t": "章", "x": 638, "y": 100, "w": 20, "h": 24},
+                {"t": "45", "x": 920, "y": 100, "w": 28, "h": 24},
+            ],
+        }
+    ]
+    boxes = _words_to_line_boxes(lines_data, page_num=5, img_w=1000, img_h=1000, actual_y_max=1.0)
+    assert [b.text for b in boxes] == ["第1章 光学", "1", "第2章", "45"]
+    assert boxes[0].x == pytest.approx(0.1)
+    assert boxes[1].x == pytest.approx(0.45)
+    assert boxes[2].x == pytest.approx(0.6)
+    assert boxes[3].x == pytest.approx(0.92)
+
+
+def test_windows_winrt_powershell_batch_parser(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    pdf_path = tmp_path / "win_scan.pdf"
+    doc = pymupdf.open()
+    doc.new_page(width=600, height=800)
+    doc.save(str(pdf_path))
+    doc.close()
+
+    monkeypatch.setattr("core.backends.windows_ocr._find_powershell5", lambda: "powershell.exe")
+    monkeypatch.setattr("core.backends.windows_ocr._detect_winrt_python_flavor", lambda: None)
+
+    fake_stdout = json.dumps(
+        {
+            "pages": {
+                "1": [
+                    {
+                        "text": "1.1 Intro 12",
+                        "words": [
+                            {"t": "1.1", "x": 100, "y": 120, "w": 40, "h": 24},
+                            {"t": "Intro", "x": 150, "y": 120, "w": 80, "h": 24},
+                            {"t": "12", "x": 900, "y": 120, "w": 30, "h": 24},
+                        ],
+                    }
+                ]
+            }
+        }
+    )
+
+    class _FakeProc:
+        returncode = 0
+        stdout = fake_stdout
+        stderr = ""
+
+    monkeypatch.setattr("subprocess.run", lambda *a, **kw: _FakeProc())
+    backend = WindowsWinRtOcrBackend(prefer_powershell=True)
+    res = backend.ocr_pages(pdf_path, [1], fast=True)
+    assert 1 in res and [b.text for b in res[1]] == ["1.1 Intro", "12"]
+
+
+def test_registry_windows_routing_selects_winrt(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("core.backends.registry.sys.platform", "win32")
+    monkeypatch.setattr(
+        "core.backends.windows_ocr._find_powershell5",
+        lambda: r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+    )
+    monkeypatch.setattr(WindowsWinRtOcrBackend, "is_available", lambda self: True)
+
+    assert get_default_ocr_backend().name == "windows_winrt"
+    assert get_default_ocr_backend(preferred="winrt").name == "windows_winrt"
+
+    caps = list_ocr_capabilities()
+    assert caps["platform"] == "win32"
+    assert caps["active_backend"] == "windows_winrt"
+    assert caps["active_mode"] == "powershell5_batch"
