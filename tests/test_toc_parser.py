@@ -20,6 +20,12 @@ def _box(text: str, x: float, y: float, w: float = 0.4, h: float = 0.015, page: 
 
 
 def test_parse_roman_valid_and_invalid() -> None:
+    from core.toc_parser import is_toc_header
+
+    assert is_toc_header("C O N T E N T S")
+    assert is_toc_header("T A B L E  O F  C O N T E N T S")
+    assert is_toc_header("TableofContents")
+    assert is_toc_header("目 录")
     assert parse_roman("iv") == 4
     assert parse_roman("VI") == 6
     assert parse_roman("xiv") == 14

@@ -159,6 +159,21 @@ def test_heading_match_rejects_running_header_and_body_prose_bag_of_chars() -> N
     ]
     assert heading_match_score("2.2.2 使用 LU 分解回代", real_page, expected_book_page=60) >= 0.90
 
+    # Spaceless canonicalization + character n-grams: glued words, letter-spaced headings, and 1-2 OCR typos
+    glued_body = [LineBox("1  T H E   W O R K   O F   T H E   L E N S   D E S I G N E R", 0.12, 0.16, 0.70, 0.025, page=21)]
+    assert heading_match_score("Chapter1 TheWorkoftheLensDesigner", glued_body, expected_book_page=1) >= 0.90
+    typo_body = [LineBox("1 Fundamentals of Optical Wavequides", 0.12, 0.16, 0.70, 0.025, page=17)]
+    assert heading_match_score("Chapter1. Fundamentals of Optica1 Waveguides", typo_body, expected_book_page=1) >= 0.65
+
+    # Roman chapter/part prefixes must preserve full numeral boundaries (longest-first, e.g. IV/IX/I)
+    from core.offset_verifier import _extract_core_and_prefix
+
+    assert _extract_core_and_prefix("Chapter IV Optics") == ("optics", "chapteriv")
+    assert _extract_core_and_prefix("Chapter IX Waves") == ("waves", "chapterix")
+    assert _extract_core_and_prefix("Part I Introduction") == ("introduction", "parti")
+    assert _extract_core_and_prefix("ChapterI Vision") == ("vision", "chapteri")
+    assert _extract_core_and_prefix("ChapterIV. Optics") == ("optics", "chapteriv")
+
 
 def test_header_footer_offset_voting_and_short_circuit_pruning(tmp_path: Path) -> None:
     """Verifies header+footer integer diff voting ignores chapter/section numbers and short-circuits on 1 strong hit."""

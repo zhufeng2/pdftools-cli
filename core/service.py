@@ -34,6 +34,7 @@ from core.pdf_engine import (
 )
 from core.toc_parser import (
     build_compact_toc_lines,
+    compute_page_spans,
     format_toc_text,
     normalize_toc_levels,
     parse_toc_boxes,
@@ -48,24 +49,17 @@ def _structural_red_flags(
     report: VerifyReport,
     total_pages: int,
 ) -> list[str]:
-    """Detect when local regex/geometry parsing missed a book's publisher layout."""
+    """Detect genuine structural layout failure (requires full LLM refine)."""
     flags: list[str] = []
     if report.confidence == "low":
         flags.append("low_confidence")
     if len(report.monotonicity_issues) >= 2 or report.out_of_range_issues:
         flags.append("page_order_or_bounds")
-    if report.level_jumps_fixed >= 3:
+    if report.level_jumps_fixed >= 5 and (
+        report.confidence != "high" or (nodes and report.level_jumps_fixed / len(nodes) >= 0.08)
+    ):
         flags.append(f"level_jumps={report.level_jumps_fixed}")
     if nodes:
-        polluted = 0
-        for n in nodes:
-            m = _TRAILING_BARE_PAGE_RE.search(n.title.strip())
-            if m:
-                val = int(m.group(1))
-                if not (1900 <= val <= 2099):
-                    polluted += 1
-        if polluted >= 3 and polluted / len(nodes) >= 0.10:
-            flags.append(f"trailing_num_pollution={polluted}/{len(nodes)}")
         max_pdf = max((n.pdf_page for n in nodes if n.pdf_page > 0), default=0)
         if total_pages >= 80 and max_pdf < int(total_pages * 0.65):
             flags.append(f"coverage_cliff={max_pdf}/{total_pages}")
@@ -358,6 +352,7 @@ class PdfTocService:
             "toc_ocr_ms": 0.0,
             "offset_sample_ms": 0.0,
             "offset_verify_ms": 0.0,
+            "llm_ms": 0.0,
         }
 
         # Step 1: Locate TOC page range (streaming .fast right-strip probe + early stop)
@@ -386,6 +381,7 @@ class PdfTocService:
             toc_page_list,
             ocr_backend=ocr,
             fast=False,
+            force_ocr=is_scanned,
             page_cache=page_cache,
         )
         timings_ms["toc_ocr_ms"] = round((time.perf_counter() - t_toc_ocr) * 1000.0, 2)
@@ -396,27 +392,77 @@ class PdfTocService:
         llm_used = False
         llm_model_used: str | None = None
         llm_usage: dict[str, int] = {}
-        flat_toc_boxes = [b for pg in sorted(toc_boxes.keys()) for b in toc_boxes[pg]]
-        compact_visual_lines = build_compact_toc_lines(toc_boxes)
+        orchestration_warnings: list[str] = []
 
         def _invoke_refine(llm_obj: LlmFallbackBackend, hint_msg: str = "") -> list[TocNode]:
-            if hasattr(llm_obj, "refine_compact_lines") and compact_visual_lines:
-                return llm_obj.refine_compact_lines(  # type: ignore[attr-defined]
-                    compact_visual_lines,
-                    total_pages=total_pages,
-                    hint=hint_msg,
-                )
+            if hasattr(llm_obj, "refine_compact_lines"):
+                compact_lines = build_compact_toc_lines(toc_boxes)
+                if compact_lines:
+                    return llm_obj.refine_compact_lines(  # type: ignore[attr-defined]
+                        compact_lines,
+                        total_pages=total_pages,
+                        hint=hint_msg,
+                    )
+            flat_boxes = [b for pg in sorted(toc_boxes.keys()) for b in toc_boxes[pg]]
             return llm_obj.refine_toc_lines(
-                flat_toc_boxes,
+                flat_boxes,
                 total_pages=total_pages,
                 hint=hint_msg,
             )
 
-        def _merge_usage(extra: dict[str, Any] | None) -> None:
+        def _merge_usage(extra: dict[str, Any] | None, model_name: str | None = None) -> None:
+            nonlocal llm_model_used
             if not extra:
                 return
             for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
                 llm_usage[key] = int(llm_usage.get(key, 0)) + int(extra.get(key, 0) or 0)
+            if model_name and not llm_model_used:
+                llm_model_used = model_name
+
+        def _run_optional_llm(
+            llm_obj: LlmFallbackBackend,
+            fn: Callable[[], list[TocNode]],
+        ) -> list[TocNode]:
+            t_llm = time.perf_counter()
+            try:
+                out = fn()
+            except TokenBudgetExceededError as exc:
+                orchestration_warnings.append(str(exc))
+                return []
+            timings_ms["llm_ms"] = round(timings_ms["llm_ms"] + (time.perf_counter() - t_llm) * 1000.0, 2)
+            _merge_usage(getattr(llm_obj, "last_usage", {}) or {}, getattr(llm_obj, "last_model_used", llm_obj.name))
+            return out
+
+        def _detect_offset(cand_nodes: Sequence[TocNode]) -> OffsetResult:
+            return auto_detect_offset(
+                p,
+                cand_nodes,
+                toc_end=toc_end,
+                total_pages=total_pages,
+                ocr_backend=ocr,
+                cached_boxes=cached_fast_boxes,
+                update_cache=True,
+                page_cache=page_cache,
+                timings_out=timings_ms,
+                force_ocr=is_scanned,
+            )
+
+        def _evaluate_nodes(cand_nodes: list[TocNode], off_res: OffsetResult) -> tuple[int | None, VerifyReport]:
+            rom_start = resolve_roman_pages(
+                p,
+                cand_nodes,
+                toc_start=toc_start,
+                toc_end=toc_end,
+                body_offset=off_res.offset,
+                total_pages=total_pages,
+                roman_anchors=roman_anchors,
+                ocr_backend=ocr,
+                cached_boxes=cached_fast_boxes,
+                page_cache=page_cache,
+                force_ocr=is_scanned,
+            )
+            apply_offset_to_nodes(cand_nodes, off_res.offset, total_pages)
+            return rom_start, verify_toc(cand_nodes, offset_result=off_res, total_pages=total_pages)
 
         if raw_llm_mode == "always":
             llm = self._get_llm(
@@ -426,12 +472,42 @@ class PdfTocService:
                 max_input_tokens=max_llm_tokens,
                 confirm_callback=llm_confirm_callback,
             )
+            t_llm = time.perf_counter()
             nodes = _invoke_refine(llm)
+            timings_ms["llm_ms"] = round(timings_ms["llm_ms"] + (time.perf_counter() - t_llm) * 1000.0, 2)
             llm_used = True
             llm_model_used = getattr(llm, "last_model_used", llm.name)
-            _merge_usage(getattr(llm, "last_usage", {}) or {})
+            _merge_usage(getattr(llm, "last_usage", {}) or {}, llm_model_used)
         else:
             nodes = parse_toc_boxes(toc_boxes)
+
+        # Localized font-encryption / missing-digit fallback: lazily acquire OS OCR when a "digital" PDF
+        # yields 0 parseable TOC entries on detected TOC pages.
+        if not nodes and not is_scanned:
+            if ocr is None:
+                ocr = self._get_ocr(preferred=ocr_backend)
+            if ocr is not None and ocr.is_available():
+                t_reocr = time.perf_counter()
+                ocr_toc_boxes, ocr_src = get_pages_lines(
+                    p,
+                    toc_page_list,
+                    ocr_backend=ocr,
+                    fast=False,
+                    force_ocr=True,
+                    page_cache=page_cache,
+                )
+                timings_ms["toc_ocr_ms"] = round(
+                    timings_ms.get("toc_ocr_ms", 0.0) + (time.perf_counter() - t_reocr) * 1000.0,
+                    2,
+                )
+                ocr_nodes = parse_toc_boxes(ocr_toc_boxes)
+                if ocr_nodes:
+                    toc_boxes = ocr_toc_boxes
+                    extraction_source = ocr_src
+                    is_scanned = True
+                    nodes = ocr_nodes
+                    if not roman_anchors:
+                        roman_anchors = extract_roman_anchors_from_boxes(toc_boxes)
 
         if not nodes and llm_enabled and not llm_used:
             llm = self._get_llm(
@@ -442,46 +518,28 @@ class PdfTocService:
                 confirm_callback=llm_confirm_callback,
             )
             if llm.is_available():
-                nodes = _invoke_refine(llm)
+                t_llm = time.perf_counter()
+                try:
+                    nodes = _invoke_refine(llm)
+                except TokenBudgetExceededError as exc:
+                    raise RuntimeError(
+                        f"No TOC entries could be parsed locally from pages {toc_start}-{toc_end} ({exc})"
+                    ) from exc
+                timings_ms["llm_ms"] = round(timings_ms["llm_ms"] + (time.perf_counter() - t_llm) * 1000.0, 2)
                 llm_used = True
                 llm_model_used = getattr(llm, "last_model_used", llm.name)
-                _merge_usage(getattr(llm, "last_usage", {}) or {})
+                _merge_usage(getattr(llm, "last_usage", {}) or {}, llm_model_used)
 
         if not nodes:
             raise RuntimeError(f"No TOC entries could be parsed from pages {toc_start}-{toc_end}")
 
         # Step 4: Offset candidate sampling + short-circuit verification (or manual override)
-        if offset is not None:
-            offset_res = OffsetResult(offset=int(offset), confidence="high", method="manual")
-        else:
-            offset_res = auto_detect_offset(
-                p,
-                nodes,
-                toc_end=toc_end,
-                total_pages=total_pages,
-                ocr_backend=ocr,
-                cached_boxes=cached_fast_boxes,
-                update_cache=True,
-                page_cache=page_cache,
-                timings_out=timings_ms,
-            )
-
-        # Resolve Roman front-matter pages and apply body offset
-        roman_start_page = resolve_roman_pages(
-            p,
-            nodes,
-            toc_start=toc_start,
-            toc_end=toc_end,
-            body_offset=offset_res.offset,
-            total_pages=total_pages,
-            roman_anchors=roman_anchors,
-            ocr_backend=ocr,
-            cached_boxes=cached_fast_boxes,
-            page_cache=page_cache,
+        offset_res = (
+            OffsetResult(offset=int(offset), confidence="high", method="manual")
+            if offset is not None
+            else _detect_offset(nodes)
         )
-        apply_offset_to_nodes(nodes, offset_res.offset, total_pages)
-        report = verify_toc(nodes, offset_result=offset_res, total_pages=total_pages)
-        orchestration_warnings: list[str] = []
+        roman_start_page, report = _evaluate_nodes(nodes, offset_res)
 
         # 5-signal structural quality gate: escalate messy/unseen publisher layouts to LLM refine
         red_flags = _structural_red_flags(nodes, report, total_pages)
@@ -494,43 +552,16 @@ class PdfTocService:
                 confirm_callback=llm_confirm_callback,
             )
             if llm.is_available():
-                try:
-                    refined = _invoke_refine(
+                refined = _run_optional_llm(
+                    llm,
+                    lambda: _invoke_refine(
                         llm,
                         hint_msg=f"offset={offset_res.offset}; flags={','.join(red_flags)}",
-                    )
-                except TokenBudgetExceededError as exc:
-                    orchestration_warnings.append(str(exc))
-                    refined = []
+                    ),
+                )
                 if refined:
-                    if offset is None:
-                        refined_offset_res = auto_detect_offset(
-                            p,
-                            refined,
-                            toc_end=toc_end,
-                            total_pages=total_pages,
-                            ocr_backend=ocr,
-                            cached_boxes=cached_fast_boxes,
-                            update_cache=True,
-                            page_cache=page_cache,
-                            timings_out=timings_ms,
-                        )
-                    else:
-                        refined_offset_res = offset_res
-                    refined_roman_start = resolve_roman_pages(
-                        p,
-                        refined,
-                        toc_start=toc_start,
-                        toc_end=toc_end,
-                        body_offset=refined_offset_res.offset,
-                        total_pages=total_pages,
-                        roman_anchors=roman_anchors,
-                        ocr_backend=ocr,
-                        cached_boxes=cached_fast_boxes,
-                        page_cache=page_cache,
-                    )
-                    apply_offset_to_nodes(refined, refined_offset_res.offset, total_pages)
-                    refined_report = verify_toc(refined, offset_result=refined_offset_res, total_pages=total_pages)
+                    refined_offset_res = _detect_offset(refined) if offset is None else offset_res
+                    refined_roman_start, refined_report = _evaluate_nodes(refined, refined_offset_res)
                     refined_flags = _structural_red_flags(refined, refined_report, total_pages)
                     no_validity_regression = (
                         not refined_report.out_of_range_issues
@@ -549,7 +580,6 @@ class PdfTocService:
                         report = refined_report
                         llm_used = True
                         llm_model_used = getattr(llm, "last_model_used", llm.name)
-                        _merge_usage(getattr(llm, "last_usage", {}) or {})
 
         # Sparse-diff polish mode: fix OCR typos on clean parsed structures with token confirmation guard
         if want_polish and not llm_used:
@@ -561,29 +591,16 @@ class PdfTocService:
                 confirm_callback=llm_confirm_callback,
             )
             if llm.is_available():
-                try:
-                    polished = llm.polish_toc_nodes(
+                polished = _run_optional_llm(
+                    llm,
+                    lambda: llm.polish_toc_nodes(
                         nodes,
                         total_pages=total_pages,
                         hint=f"offset={offset_res.offset},scanned={is_scanned}",
-                    )
-                except TokenBudgetExceededError as exc:
-                    orchestration_warnings.append(str(exc))
-                    polished = []
+                    ),
+                )
                 if polished and len(polished) == len(nodes):
-                    resolve_roman_pages(
-                        p,
-                        polished,
-                        toc_start=toc_start,
-                        toc_end=toc_end,
-                        body_offset=offset_res.offset,
-                        total_pages=total_pages,
-                        roman_anchors=roman_anchors,
-                        ocr_backend=ocr,
-                        cached_boxes=cached_fast_boxes,
-                    )
-                    apply_offset_to_nodes(polished, offset_res.offset, total_pages)
-                    pol_report = verify_toc(polished, offset_result=offset_res, total_pages=total_pages)
+                    _, pol_report = _evaluate_nodes(polished, offset_res)
                     if not pol_report.out_of_range_issues and len(pol_report.monotonicity_issues) <= len(
                         report.monotonicity_issues
                     ):
@@ -591,7 +608,6 @@ class PdfTocService:
                         report = pol_report
                         llm_used = True
                         llm_model_used = getattr(llm, "last_model_used", llm.name)
-                        _merge_usage(getattr(llm, "last_usage", {}) or {})
 
         # Targeted low-token anomaly repair: if residual non-monotonic/out-of-range pages remain,
         # send ONLY the broken rows + +-2 valid neighbors to LLM (no hardcoded OCR digit rules).
@@ -604,29 +620,20 @@ class PdfTocService:
                 confirm_callback=llm_confirm_callback,
             )
             if llm.is_available() and hasattr(llm, "repair_anomalous_nodes"):
-                try:
-                    repaired = llm.repair_anomalous_nodes(  # type: ignore[attr-defined]
+                repaired = _run_optional_llm(
+                    llm,
+                    lambda: llm.repair_anomalous_nodes(  # type: ignore[attr-defined]
                         nodes,
                         total_pages=total_pages,
                         hint=f"offset={offset_res.offset}",
-                    )
-                except TokenBudgetExceededError as exc:
-                    orchestration_warnings.append(str(exc))
-                    repaired = []
+                    ),
+                )
                 if repaired and len(repaired) == len(nodes):
-                    repaired_offset_res = offset_res
-                    if offset is None and offset_res.confidence != "high":
-                        repaired_offset_res = auto_detect_offset(
-                            p,
-                            repaired,
-                            toc_end=toc_end,
-                            total_pages=total_pages,
-                            ocr_backend=ocr,
-                            cached_boxes=cached_fast_boxes,
-                            update_cache=True,
-                            page_cache=page_cache,
-                            timings_out=timings_ms,
-                        )
+                    repaired_offset_res = (
+                        _detect_offset(repaired)
+                        if offset is None and offset_res.confidence != "high"
+                        else offset_res
+                    )
                     apply_offset_to_nodes(repaired, repaired_offset_res.offset, total_pages)
                     rep_report = verify_toc(repaired, offset_result=repaired_offset_res, total_pages=total_pages)
                     if len(rep_report.out_of_range_issues) <= len(report.out_of_range_issues) and (
@@ -639,7 +646,6 @@ class PdfTocService:
                         report = rep_report
                         llm_used = True
                         llm_model_used = getattr(llm, "last_model_used", llm.name)
-                        _merge_usage(getattr(llm, "last_usage", {}) or {})
 
         if orchestration_warnings:
             for warn in orchestration_warnings:
@@ -660,15 +666,29 @@ class PdfTocService:
 
         normalize_toc_levels(nodes)
 
-        # Step 6: Write back (unless --dry-run or blocked by low confidence without --force)
+        # Step 6: Write back (unless --dry-run or blocked without --force)
         write_info: dict[str, Any] | None = None
         if dry_run:
             status = "dry_run"
-        elif report.out_of_range_issues:
+        elif report.out_of_range_issues and not force:
             status = "aborted_out_of_range"
         elif not report.ok and not force:
             status = "aborted_low_confidence"
         else:
+            clamped = 0
+            if report.out_of_range_issues and force:
+                for node in nodes:
+                    if node.pdf_page < 1:
+                        node.pdf_page = 1
+                        clamped += 1
+                    elif node.pdf_page > total_pages:
+                        node.pdf_page = total_pages
+                        clamped += 1
+                if clamped:
+                    compute_page_spans(nodes, total_pages)
+                    report.warnings.append(
+                        f"Forced write (--force): clamped {clamped} out-of-range bookmark(s) to 1..{total_pages}"
+                    )
             write_info = write_bookmarks_and_labels(
                 p,
                 nodes,

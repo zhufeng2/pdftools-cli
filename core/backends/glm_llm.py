@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from bisect import bisect_right
+import copy
 import json
 import random
 import re
@@ -53,6 +54,7 @@ _REFINE_SYSTEM_PROMPT = (
 )
 
 DEFAULT_MAX_INPUT_TOKENS = 6000
+DEFAULT_MAX_EST_OUTPUT_TOKENS = 1500  # ~8-10s at ~150 tok/s; heavier rewrites require interactive confirmation or --yes
 _CJK_CHAR_RE = re.compile(r"[\u4e00-\u9fff]")
 
 
@@ -70,8 +72,8 @@ def _estimate_tokens(text: str) -> int:
 
 _POLISH_SYSTEM_PROMPT = (
     "Proofread book TOC lines (format: id|level|page|title; page prefixed 'r' is Roman).\n"
-    "Fix obvious OCR typos (e.g. 买例->实例, 5言->引言, 政计->设计, corrupted math/Greek/optical symbols like μj/φ/P0,Q0/×) "
-    "and obvious level jumps (>+1).\n"
+    "Fix obvious OCR typos (e.g. 买例->实例, 5言->引言, 政计->设计, corrupted math/Greek/optical symbols like μj/φ/P0,Q0/×), "
+    "strip stray trailing page numbers inside titles, and fix obvious level jumps (>+1).\n"
     "Do NOT change valid pages; ONLY repair page if it breaks monotonic order or exceeds total_pages.\n"
     "Output minified single-line JSON ONLY containing ONLY modified items (omit unchanged items): "
     "{\"p\":[[id,level,page,\"fixed_title\"],...]} (use {\"p\":[]} if nothing needs fixing)."
@@ -235,6 +237,7 @@ class GlmLlmBackend:
         user_content: str,
         model: str,
         max_tokens: int = 4096,
+        est_output_tokens: int = 0,
     ) -> dict[str, Any]:
         api_key = self._resolve_key()
         if not api_key:
@@ -249,15 +252,27 @@ class GlmLlmBackend:
             raise ValueError(f"Configured API key for provider '{self.provider}' contains invalid control characters")
 
         est_in = _estimate_tokens(system_prompt) + _estimate_tokens(user_content)
-        if self._max_input_tokens > 0 and est_in > self._max_input_tokens:
-            approved = False
-            if self._confirm_callback is not None:
-                approved = bool(self._confirm_callback(est_in, self._max_input_tokens, model))
-            if not approved:
-                raise TokenBudgetExceededError(
-                    f"Skipped LLM: estimated ~{est_in} input tokens exceeds threshold {self._max_input_tokens} "
-                    f"(approve interactively, or pass --yes / --max-llm-tokens)"
-                )
+        if self._max_input_tokens > 0:
+            out_cap = min(DEFAULT_MAX_EST_OUTPUT_TOKENS, max(600, self._max_input_tokens // 2))
+            if est_in > self._max_input_tokens:
+                approved = False
+                if self._confirm_callback is not None:
+                    approved = bool(self._confirm_callback(est_in, self._max_input_tokens, model))
+                if not approved:
+                    raise TokenBudgetExceededError(
+                        f"Skipped LLM: estimated ~{est_in} input tokens exceeds threshold {self._max_input_tokens} "
+                        f"(approve interactively, or pass --yes / --max-llm-tokens)"
+                    )
+            elif est_output_tokens > out_cap:
+                approved = False
+                if self._confirm_callback is not None:
+                    approved = bool(self._confirm_callback(est_output_tokens, out_cap, model))
+                if not approved:
+                    est_sec = max(1, est_output_tokens // 150)
+                    raise TokenBudgetExceededError(
+                        f"Skipped slow LLM rewrite: estimated ~{est_output_tokens} output tokens (~{est_sec}s) "
+                        f"exceeds unattended limit {out_cap} (approve interactively, or pass --yes)"
+                    )
 
         conc = self._max_concurrency or _default_concurrency_for_model(model)
         sem = _get_model_semaphore(model, conc)
@@ -281,10 +296,7 @@ class GlmLlmBackend:
             "Content-Type": "application/json",
         }
 
-        last_exc: Exception | None = None
-        retries = 0
         parse_retries = 0
-        length_bumped = False
         usage_acc = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
         self.last_usage = {}
 
@@ -298,26 +310,22 @@ class GlmLlmBackend:
                         timeout=self._timeout,
                     )
                 except requests.RequestException as exc:
-                    last_exc = RuntimeError(
-                        f"LLM transport error ({type(exc).__name__}) for provider={self.provider}, model={model}"
-                    )
                     if attempt < self._max_retries:
-                        retries += 1
                         time.sleep(min(8.0, 0.8 * (2**attempt) + random.uniform(0.0, 0.3)))
                         continue
-                    raise last_exc from None
+                    raise RuntimeError(
+                        f"LLM transport error ({type(exc).__name__}) for provider={self.provider}, model={model}"
+                    ) from None
 
             err_code = _extract_zhipu_error_code(resp)
             if resp.status_code in (429, 500, 502, 503, 504) or (err_code in _RETRYABLE_ZHIPU_CODES):
-                last_exc = RuntimeError(
+                if attempt < self._max_retries:
+                    time.sleep(min(10.0, 1.0 * (2**attempt) + random.uniform(0.1, 0.5)))
+                    continue
+                raise RuntimeError(
                     f"LLM API rate/server limit (provider={self.provider}, status={resp.status_code}, "
                     f"code={err_code}, model={model})"
                 )
-                if attempt < self._max_retries:
-                    retries += 1
-                    time.sleep(min(10.0, 1.0 * (2**attempt) + random.uniform(0.1, 0.5)))
-                    continue
-                raise last_exc
 
             if resp.status_code >= 400:
                 raise RuntimeError(
@@ -333,7 +341,7 @@ class GlmLlmBackend:
                 usage_acc["total_tokens"] += int(raw_usage.get("total_tokens", 0) or 0)
                 self.last_usage = dict(usage_acc)
             self.last_model_used = model
-            self.last_retry_count = retries
+            self.last_retry_count = attempt
 
             choices = body.get("choices") or []
             if not choices:
@@ -343,29 +351,20 @@ class GlmLlmBackend:
             msg = choice0.get("message") or {}
             content = str(msg.get("content") or "").strip()
             try:
-                parsed = _extract_json_object(content)
-                return parsed
-            except (ValueError, json.JSONDecodeError) as exc:
+                return _extract_json_object(content)
+            except (ValueError, json.JSONDecodeError):
                 if finish_reason == "length":
                     cur_cap = int(payload.get("max_tokens", max_tokens))
-                    if not length_bumped and cur_cap < 8192 and attempt < self._max_retries:
-                        length_bumped = True
-                        payload["max_tokens"] = 8192
-                        retries += 1
-                        continue
                     raise ValueError(
                         f"LLM output truncated at max_tokens={cur_cap} (finish_reason=length, model={model})"
                     ) from None
-                last_exc = exc
                 if parse_retries < 1 and attempt < self._max_retries:
                     parse_retries += 1
-                    retries += 1
                     time.sleep(0.5)
                     continue
                 raise
 
-        assert last_exc is not None
-        raise last_exc
+        raise RuntimeError(f"LLM call exhausted retries (provider={self.provider}, model={model})")
 
     def _call_with_optional_fallback(
         self,
@@ -373,6 +372,7 @@ class GlmLlmBackend:
         system_prompt: str,
         user_content: str,
         max_tokens: int = 4096,
+        est_output_tokens: int = 0,
     ) -> dict[str, Any]:
         try:
             return self._call_chat_json(
@@ -380,6 +380,7 @@ class GlmLlmBackend:
                 user_content=user_content,
                 model=self.model,
                 max_tokens=max_tokens,
+                est_output_tokens=est_output_tokens,
             )
         except TokenBudgetExceededError:
             raise
@@ -390,72 +391,55 @@ class GlmLlmBackend:
                     user_content=user_content,
                     model=self.fallback_model,
                     max_tokens=max_tokens,
+                    est_output_tokens=est_output_tokens,
                 )
             raise
 
     def _decode_refined_payload(self, parsed: dict[str, Any]) -> list[TocNode]:
-        nodes: list[TocNode] = []
-
+        raw_items: list[tuple[Any, Any, Any, bool, str, bool]] = []
         # Compact tuple format: {"e": [[level, title, page_or_roman], ...]}
         compact_entries = parsed.get("e")
         if isinstance(compact_entries, list):
             for row in compact_entries:
-                if not isinstance(row, list) or len(row) < 3:
-                    continue
-                try:
-                    level = max(1, min(6, int(row[0])))
-                except (TypeError, ValueError):
-                    level = 1
-                title = str(row[1]).strip()
-                if not title:
-                    continue
-                raw_p = row[2]
-                book_page: int | None = None
-                is_roman = False
-                roman_label = ""
-                if isinstance(raw_p, int):
-                    book_page = raw_p
-                elif raw_p is not None:
-                    sp = str(raw_p).strip()
-                    if sp.isdigit():
-                        book_page = int(sp)
-                    else:
-                        rv = parse_roman(sp)
-                        if rv is not None:
-                            book_page = rv
-                            is_roman = True
-                            roman_label = sp.lower()
-                nodes.append(
-                    TocNode(
-                        level=level,
-                        title=title,
-                        book_page=book_page,
-                        is_roman=is_roman,
-                        roman_label=roman_label,
+                if isinstance(row, list) and len(row) >= 3:
+                    raw_items.append((row[0], row[1], row[2], False, "", True))
+        else:
+            # Backward-compatible verbose format: {"entries": [{...}]}
+            for item in parsed.get("entries", []):
+                if isinstance(item, dict):
+                    raw_items.append(
+                        (
+                            item.get("level", 1),
+                            item.get("title", ""),
+                            item.get("book_page"),
+                            bool(item.get("is_roman", False)),
+                            str(item.get("roman_label", "")).strip(),
+                            False,
+                        )
                     )
-                )
-            return nodes
 
-        # Backward-compatible verbose format: {"entries": [{...}]}
-        raw_entries = parsed.get("entries", [])
-        for item in raw_entries:
-            if not isinstance(item, dict):
-                continue
-            title = str(item.get("title", "")).strip()
+        nodes: list[TocNode] = []
+        for raw_lvl, raw_title, raw_p, is_roman, roman_label, infer_roman in raw_items:
+            title = str(raw_title).strip()
             if not title:
                 continue
             try:
-                level = max(1, min(6, int(item.get("level", 1))))
+                level = max(1, min(6, int(raw_lvl)))
             except (TypeError, ValueError):
                 level = 1
-            raw_bp = item.get("book_page")
-            book_page = None
-            if isinstance(raw_bp, int):
-                book_page = raw_bp
-            elif raw_bp is not None and str(raw_bp).strip().isdigit():
-                book_page = int(str(raw_bp).strip())
-            is_roman = bool(item.get("is_roman", False))
-            roman_label = str(item.get("roman_label", "")).strip()
+            book_page: int | None = None
+            if isinstance(raw_p, int):
+                book_page = raw_p
+            elif raw_p is not None:
+                sp = str(raw_p).strip()
+                if sp.isdigit():
+                    book_page = int(sp)
+                elif infer_roman:
+                    rv = parse_roman(sp)
+                    if rv is not None:
+                        book_page = rv
+                        is_roman = True
+                        roman_label = sp.lower()
             nodes.append(
                 TocNode(
                     level=level,
@@ -467,6 +451,28 @@ class GlmLlmBackend:
             )
         return nodes
 
+    def _refine_lines_common(
+        self,
+        formatted_lines: Sequence[str],
+        *,
+        total_pages: int,
+        hint: str,
+        est_tokens_per_line: int,
+    ) -> list[TocNode]:
+        self.last_usage = {}
+        user_content = (
+            f"total_pages={total_pages}\n"
+            + (f"hint={hint}\n" if hint else "")
+            + "\n".join(formatted_lines)
+        )
+        parsed = self._call_with_optional_fallback(
+            system_prompt=_REFINE_SYSTEM_PROMPT,
+            user_content=user_content,
+            max_tokens=8192,
+            est_output_tokens=len(formatted_lines) * est_tokens_per_line,
+        )
+        return self._decode_refined_payload(parsed)
+
     def refine_compact_lines(
         self,
         compact_lines: Sequence[str],
@@ -475,17 +481,12 @@ class GlmLlmBackend:
         hint: str = "",
     ) -> list[TocNode]:
         """Parse pre-assembled reading-order lines ('indent|text') with ~70% fewer input tokens than raw boxes."""
-        user_content = (
-            f"total_pages={total_pages}\n"
-            + (f"hint={hint}\n" if hint else "")
-            + "\n".join(compact_lines)
+        return self._refine_lines_common(
+            compact_lines,
+            total_pages=total_pages,
+            hint=hint,
+            est_tokens_per_line=22,
         )
-        parsed = self._call_with_optional_fallback(
-            system_prompt=_REFINE_SYSTEM_PROMPT,
-            user_content=user_content,
-            max_tokens=8192,
-        )
-        return self._decode_refined_payload(parsed)
 
     def refine_toc_lines(
         self,
@@ -498,17 +499,12 @@ class GlmLlmBackend:
             f"img{b.page} {b.x:.2f} {b.y:.2f} {b.x_right:.2f} {b.text}"
             for b in lines
         ]
-        user_content = (
-            f"total_pages={total_pages}\n"
-            + (f"hint={hint}\n" if hint else "")
-            + "\n".join(compact_lines)
+        return self._refine_lines_common(
+            compact_lines,
+            total_pages=total_pages,
+            hint=hint,
+            est_tokens_per_line=18,
         )
-        parsed = self._call_with_optional_fallback(
-            system_prompt=_REFINE_SYSTEM_PROMPT,
-            user_content=user_content,
-            max_tokens=8192,
-        )
-        return self._decode_refined_payload(parsed)
 
     def polish_toc_nodes(
         self,
@@ -518,6 +514,7 @@ class GlmLlmBackend:
         hint: str = "",
     ) -> list[TocNode]:
         """Polish OCR typos & anomalous pages via ultra-compact sparse diff patches."""
+        self.last_usage = {}
         if not nodes:
             return []
 
@@ -537,64 +534,51 @@ class GlmLlmBackend:
         parsed = self._call_with_optional_fallback(
             system_prompt=_POLISH_SYSTEM_PROMPT,
             user_content=user_content,
+            est_output_tokens=len(nodes) * 8,
         )
 
         # Normalize either sparse patch {"p": [[id, level, page, title], ...]}
         # or full {"entries": [{"id": ..., "level": ..., "title": ..., "book_page": ...}]}
         patch_by_id: dict[int, tuple[int | None, Any, str]] = {}
-
+        raw_patch_rows: list[tuple[Any, Any, Any, Any, bool]] = []
         if isinstance(parsed.get("p"), list):
             for row in parsed["p"]:
-                if not isinstance(row, list) or len(row) < 4:
-                    continue
-                rid = _parse_strict_int(row[0])
-                if rid is None or not (0 <= rid < len(nodes)):
-                    continue
-                raw_lvl = _parse_strict_int(row[1])
-                rlvl: int | None = max(1, min(6, raw_lvl)) if raw_lvl is not None else None
-                patch_by_id[rid] = (rlvl, row[2], str(row[3]).strip())
+                if isinstance(row, list) and len(row) >= 4:
+                    raw_patch_rows.append((row[0], row[1], row[2], row[3], False))
         elif isinstance(parsed.get("entries"), list):
             raw_entries = parsed["entries"]
             if len(raw_entries) < max(1, int(len(nodes) * 0.85)):
                 return list(nodes)
             for item in raw_entries:
-                if not isinstance(item, dict):
-                    continue
-                rid = _parse_strict_int(item.get("id"))
-                if rid is None or not (0 <= rid < len(nodes)):
-                    continue
-                raw_lvl = _parse_strict_int(item.get("level", nodes[rid].level))
-                rlvl = max(1, min(6, raw_lvl)) if raw_lvl is not None else None
-                patch_by_id[rid] = (rlvl, item.get("book_page"), str(item.get("title", "")).strip())
+                if isinstance(item, dict):
+                    raw_patch_rows.append((item.get("id"), item.get("level"), item.get("book_page"), item.get("title", ""), True))
         else:
             return list(nodes)
+
+        for raw_id, raw_lvl_val, raw_bp_val, raw_title_val, default_orig_lvl in raw_patch_rows:
+            rid = _parse_strict_int(raw_id)
+            if rid is None or not (0 <= rid < len(nodes)):
+                continue
+            lvl_in = nodes[rid].level if (default_orig_lvl and raw_lvl_val is None) else raw_lvl_val
+            raw_lvl = _parse_strict_int(lvl_in)
+            rlvl: int | None = max(1, min(6, raw_lvl)) if raw_lvl is not None else None
+            patch_by_id[rid] = (rlvl, raw_bp_val, str(raw_title_val).strip())
 
         valid_indices = _valid_monotonic_indices(nodes, total_pages)
         polished: list[TocNode] = []
         last_valid_bp: int | None = None
         for idx, orig in enumerate(nodes):
+            node_copy = copy.copy(orig)
             upd = patch_by_id.get(idx)
             if upd is None:
-                polished.append(
-                    TocNode(
-                        level=orig.level,
-                        title=orig.title,
-                        book_page=orig.book_page,
-                        pdf_page=orig.pdf_page,
-                        pdf_end=orig.pdf_end,
-                        is_absolute=orig.is_absolute,
-                        is_roman=orig.is_roman,
-                        roman_label=orig.roman_label,
-                        source_page=orig.source_page,
-                    )
-                )
+                polished.append(node_copy)
                 if idx in valid_indices and orig.book_page is not None:
                     last_valid_bp = orig.book_page
                 continue
 
             new_lvl, cand_bp, cand_title = upd
-            final_title = cand_title or orig.title
-            final_level = new_lvl if new_lvl is not None else orig.level
+            node_copy.title = cand_title or orig.title
+            node_copy.level = new_lvl if new_lvl is not None else orig.level
 
             # Page-number anti-tamper lock: keep original book_page unless original was anomalous
             new_bp = orig.book_page
@@ -617,21 +601,11 @@ class GlmLlmBackend:
             elif idx in valid_indices and orig.book_page is not None:
                 last_valid_bp = orig.book_page
 
-            page_unchanged = new_bp == orig.book_page
-
-            polished.append(
-                TocNode(
-                    level=final_level,
-                    title=final_title,
-                    book_page=new_bp,
-                    pdf_page=orig.pdf_page if page_unchanged else 0,
-                    pdf_end=orig.pdf_end if page_unchanged else 0,
-                    is_absolute=orig.is_absolute,
-                    is_roman=orig.is_roman,
-                    roman_label=orig.roman_label,
-                    source_page=orig.source_page,
-                )
-            )
+            node_copy.book_page = new_bp
+            if new_bp != orig.book_page:
+                node_copy.pdf_page = 0
+                node_copy.pdf_end = 0
+            polished.append(node_copy)
         return polished
 
     def repair_anomalous_nodes(
@@ -642,6 +616,7 @@ class GlmLlmBackend:
         hint: str = "",
     ) -> list[TocNode]:
         """Send ONLY non-monotonic / out-of-range TOC rows plus +-2 valid neighbors to LLM for surgical repair."""
+        self.last_usage = {}
         if not nodes or total_pages < 1:
             return list(nodes)
 
@@ -663,10 +638,7 @@ class GlmLlmBackend:
             hi = nodes[anchors[pos]].book_page if pos < len(anchors) else total_pages
             assert lo is not None and hi is not None
             bounds_by_idx[idx] = (max(1, lo), min(total_pages, hi))
-            for k in range(max(0, pos - 2), pos):
-                selected.add(anchors[k])
-            for k in range(pos, min(len(anchors), pos + 2)):
-                selected.add(anchors[k])
+            selected.update(anchors[max(0, pos - 2) : pos + 2])
 
         rows: list[str] = []
         for idx in sorted(selected):
@@ -687,6 +659,7 @@ class GlmLlmBackend:
             system_prompt=_ANOMALY_REPAIR_SYSTEM_PROMPT,
             user_content=user_content,
             max_tokens=2048,
+            est_output_tokens=len(bad_indices) * 25,
         )
 
         raw_patches = parsed.get("p")
@@ -708,39 +681,12 @@ class GlmLlmBackend:
         repaired: list[TocNode] = []
         last_bp = 1
         for idx, orig in enumerate(nodes):
-            if idx in valid_indices:
-                repaired.append(
-                    TocNode(
-                        level=orig.level,
-                        title=orig.title,
-                        book_page=orig.book_page,
-                        pdf_page=orig.pdf_page,
-                        pdf_end=orig.pdf_end,
-                        is_absolute=orig.is_absolute,
-                        is_roman=orig.is_roman,
-                        roman_label=orig.roman_label,
-                        source_page=orig.source_page,
-                    )
-                )
-                if orig.book_page is not None:
-                    last_bp = orig.book_page
-                continue
-
-            upd = patch_by_id.get(idx)
+            node_copy = copy.copy(orig)
+            upd = None if idx in valid_indices else patch_by_id.get(idx)
             if upd is None:
-                repaired.append(
-                    TocNode(
-                        level=orig.level,
-                        title=orig.title,
-                        book_page=orig.book_page,
-                        pdf_page=orig.pdf_page,
-                        pdf_end=orig.pdf_end,
-                        is_absolute=orig.is_absolute,
-                        is_roman=orig.is_roman,
-                        roman_label=orig.roman_label,
-                        source_page=orig.source_page,
-                    )
-                )
+                if idx in valid_indices and orig.book_page is not None:
+                    last_bp = orig.book_page
+                repaired.append(node_copy)
                 continue
 
             cand_bp, cand_title = upd
@@ -751,21 +697,13 @@ class GlmLlmBackend:
                 new_bp = cand_bp
                 last_bp = cand_bp
 
-            page_unchanged = new_bp == orig.book_page
-            final_title = cand_title if (cand_title and not page_unchanged) else orig.title
-            repaired.append(
-                TocNode(
-                    level=orig.level,
-                    title=final_title,
-                    book_page=new_bp,
-                    pdf_page=orig.pdf_page if page_unchanged else 0,
-                    pdf_end=orig.pdf_end if page_unchanged else 0,
-                    is_absolute=orig.is_absolute,
-                    is_roman=orig.is_roman,
-                    roman_label=orig.roman_label,
-                    source_page=orig.source_page,
-                )
-            )
+            if new_bp != orig.book_page:
+                node_copy.book_page = new_bp
+                node_copy.pdf_page = 0
+                node_copy.pdf_end = 0
+                if cand_title:
+                    node_copy.title = cand_title
+            repaired.append(node_copy)
         return repaired
 
 

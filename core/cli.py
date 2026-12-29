@@ -38,11 +38,11 @@ def _parse_page_range(spec: str) -> tuple[int, int]:
 def _confirm_over_budget(est_tokens: int, threshold: int, model: str) -> bool:
     if not sys.stdin.isatty():
         return False
-    est_in_cost = est_tokens * 0.8 / 1_000_000
+    est_sec = max(1, est_tokens // 150)
     try:
         ans = input(
-            f"[LLM Token Confirm] Estimated ~{est_tokens} input tokens (~¥{est_in_cost:.4f} input on {model}) "
-            f"exceeds threshold {threshold}. Continue? [y/N]: "
+            f"[LLM Confirm] Estimated ~{est_tokens} tokens (~{est_sec}s on {model}) "
+            f"exceeds unattended limit {threshold}. Continue? [y/N]: "
         )
     except EOFError:
         return False
@@ -78,10 +78,11 @@ def _print_auto(data: dict[str, Any]) -> None:
     off = data["offset"]
     ver = data["verification"]
     llm_tag = ""
-    if data.get("llm_used"):
-        tok = (data.get("llm_usage") or {}).get("total_tokens")
+    tok = (data.get("llm_usage") or {}).get("total_tokens")
+    if data.get("llm_used") or tok:
         tok_part = f"/{tok}tok" if tok else ""
-        llm_tag = f", llm={data['llm_model']}{tok_part}"
+        reverted = "(reverted)" if (tok and not data.get("llm_used")) else ""
+        llm_tag = f", llm={data.get('llm_model') or 'llm'}{tok_part}{reverted}"
     print(
         f"[{data['status']}] {Path(data['pdf_path']).name} "
         f"({data['total_pages']}p, {'scanned' if data['is_scanned'] else 'digital'}, "
@@ -96,11 +97,13 @@ def _print_auto(data: dict[str, Any]) -> None:
     if isinstance(timings, dict) and timings:
         ocr_ops = data.get("ocr_pages_count")
         ocr_tag = f", ocr_ops={ocr_ops}" if ocr_ops is not None else ""
+        llm_ms = timings.get("llm_ms", 0)
+        llm_ms_tag = f", llm={llm_ms:.0f}ms" if llm_ms else ""
         print(
             f"  Timings: probe={timings.get('toc_probe_ms', 0):.0f}ms, "
             f"toc_ocr={timings.get('toc_ocr_ms', 0):.0f}ms, "
             f"off_sample={timings.get('offset_sample_ms', 0):.0f}ms, "
-            f"off_verify={timings.get('offset_verify_ms', 0):.0f}ms, "
+            f"off_verify={timings.get('offset_verify_ms', 0):.0f}ms{llm_ms_tag}, "
             f"total={timings.get('total_ms', data.get('elapsed_ms', 0)):.0f}ms{ocr_tag}"
         )
     if data.get("write"):
@@ -112,6 +115,11 @@ def _print_auto(data: dict[str, Any]) -> None:
     if ver.get("warnings"):
         for warn in ver["warnings"]:
             print(f"  Warning: {warn}")
+    if data["status"] in ("aborted_out_of_range", "aborted_low_confidence"):
+        print(
+            f"  Hint: Pass --force to write using offset={off['offset']} "
+            f"(any out-of-range pages will be clamped to 1..{data['total_pages']})."
+        )
 
 
 def _print_inspect(data: dict[str, Any]) -> None:
@@ -258,18 +266,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_auto.add_argument("--dry-run", action="store_true", help="Extract and verify without modifying PDF")
     p_auto.add_argument("--force", action="store_true", help="Write bookmarks even if verification confidence is low")
     p_auto.add_argument("--no-page-labels", action="store_true", help="Skip writing PDF logical /PageLabels")
-    p_auto.add_argument("--json", action="store_true", help="Emit compact JSON summary")
 
     # inspect
     p_insp = sub.add_parser("inspect", help="Inspect PDF metadata, text layer, outline, and page labels")
     p_insp.add_argument("pdf", help="Path to PDF file")
-    p_insp.add_argument("--json", action="store_true", help="Emit compact JSON summary")
 
     # outline
     p_out = sub.add_parser("outline", help="Display structured PDF outline with physical page spans")
     p_out.add_argument("pdf", help="Path to PDF file")
     p_out.add_argument("--max-level", type=int, default=None, help="Limit maximum outline depth displayed")
-    p_out.add_argument("--json", action="store_true", help="Emit compact JSON summary")
 
     # read
     p_read = sub.add_parser("read", help="Read text only for a matched outline section (token-frugal)")
@@ -282,14 +287,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="OS-native local OCR backend for scanned PDFs (default: auto)",
     )
-    p_read.add_argument("--json", action="store_true", help="Emit compact JSON summary")
 
     # split
     p_split = sub.add_parser("split", help="Split PDF by bookmark level and preserve shifted sub-bookmarks")
     p_split.add_argument("pdf", help="Path to PDF file")
     p_split.add_argument("-L", "--level", type=int, default=1, help="Bookmark level to split at (default: 1)")
     p_split.add_argument("-d", "--dir", dest="output_dir", default=None, help="Output directory for chapter PDFs")
-    p_split.add_argument("--json", action="store_true", help="Emit compact JSON summary")
 
     # apply
     p_apply = sub.add_parser("apply", help="Apply an edited TOC text file or stdin directly to a PDF")
@@ -300,12 +303,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_apply.add_argument("--offset", type=int, default=0, help="Page offset to add to non-absolute entries")
     p_apply.add_argument("-o", "--output", default=None, help="Explicit output PDF path (default: in-place)")
     p_apply.add_argument("--no-page-labels", action="store_true", help="Skip writing PDF logical /PageLabels")
-    p_apply.add_argument("--json", action="store_true", help="Emit compact JSON summary")
 
     # audit
     p_audit = sub.add_parser("audit", help="Audit a PDF or directory of PDFs for bookmark & label health")
     p_audit.add_argument("path", help="Path to a PDF file, directory, or zotero:<key|keyword>")
-    p_audit.add_argument("--json", action="store_true", help="Emit compact JSON summary")
 
     # zotero
     p_zot = sub.add_parser("zotero", help="Search local Zotero PDF attachments read-only without DB locks")
@@ -315,7 +316,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_zot.add_argument("--missing-toc", action="store_true", help="Show only PDFs missing usable multi-level bookmarks")
     p_zot.add_argument("--inspect", action="store_true", help="Include page count and bookmark status for each match")
     p_zot.add_argument("--limit", type=int, default=50, help="Max results to display (default: 50)")
-    p_zot.add_argument("--json", action="store_true", help="Emit compact JSON summary")
 
     # config
     p_cfg = sub.add_parser("config", help="Manage local API keys in ~/.pdftools-cli.json (0600, outside git)")
@@ -323,7 +323,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_set = cfg_sub.add_parser("set-key", help="Prompt and save an API key locally for glm, qwen, or openai")
     p_set.add_argument("provider", choices=("glm", "qwen", "openai"), help="LLM provider name")
     p_show = cfg_sub.add_parser("show", help="Show configured provider key status (never prints secrets)")
-    p_show.add_argument("--json", action="store_true", help="Emit compact JSON summary")
+
+    for sp in (p_auto, p_insp, p_out, p_read, p_split, p_apply, p_audit, p_zot, p_show):
+        sp.add_argument("--json", action="store_true", help="Emit compact JSON summary")
 
     return parser
 
@@ -358,62 +360,57 @@ def main(argv: Sequence[str] | None = None, *, service: PdfTocService | None = N
             _emit(data, as_json=args.json, human_fn=_print_auto)
             return 0 if data["status"] in ("written", "dry_run") else 2
 
+        simple_res: tuple[dict[str, Any], Any] | None = None
         if args.command == "inspect":
-            data = svc.inspect(args.pdf)
-            _emit(data, as_json=args.json, human_fn=_print_inspect)
-            return 0
-
-        if args.command == "outline":
-            data = svc.outline(args.pdf, max_level=args.max_level)
-            _emit(data, as_json=args.json, human_fn=_print_outline)
-            return 0
-
-        if args.command == "read":
-            data = svc.read(
-                args.pdf,
-                section=args.section,
-                max_pages=args.max_pages,
-                ocr_backend=args.ocr,
+            simple_res = (svc.inspect(args.pdf), _print_inspect)
+        elif args.command == "outline":
+            simple_res = (svc.outline(args.pdf, max_level=args.max_level), _print_outline)
+        elif args.command == "read":
+            simple_res = (
+                svc.read(
+                    args.pdf,
+                    section=args.section,
+                    max_pages=args.max_pages,
+                    ocr_backend=args.ocr,
+                ),
+                _print_read,
             )
-            _emit(data, as_json=args.json, human_fn=_print_read)
-            return 0
-
-        if args.command == "split":
-            data = svc.split(args.pdf, level=args.level, output_dir=args.output_dir)
-            _emit(data, as_json=args.json, human_fn=_print_split)
-            return 0
-
-        if args.command == "apply":
+        elif args.command == "split":
+            simple_res = (svc.split(args.pdf, level=args.level, output_dir=args.output_dir), _print_split)
+        elif args.command == "apply":
             toc_text = (
                 sys.stdin.read()
                 if args.stdin
                 else Path(args.toc_file).read_text(encoding="utf-8")
             )
-            data = svc.apply(
-                args.pdf,
-                toc_text=toc_text,
-                offset=args.offset,
-                output_path=args.output,
-                write_page_labels=not args.no_page_labels,
+            simple_res = (
+                svc.apply(
+                    args.pdf,
+                    toc_text=toc_text,
+                    offset=args.offset,
+                    output_path=args.output,
+                    write_page_labels=not args.no_page_labels,
+                ),
+                _print_apply,
             )
-            _emit(data, as_json=args.json, human_fn=_print_apply)
-            return 0
-
-        if args.command == "audit":
-            data = svc.audit(args.path)
-            _emit(data, as_json=args.json, human_fn=_print_audit)
-            return 0
-
-        if args.command == "zotero":
-            data = svc.zotero_list(
-                query=args.query,
-                zotero_dir=args.zotero_dir,
-                min_pages=args.min_pages,
-                missing_toc_only=args.missing_toc,
-                inspect_pdfs=args.inspect,
-                limit=args.limit,
+        elif args.command == "audit":
+            simple_res = (svc.audit(args.path), _print_audit)
+        elif args.command == "zotero":
+            simple_res = (
+                svc.zotero_list(
+                    query=args.query,
+                    zotero_dir=args.zotero_dir,
+                    min_pages=args.min_pages,
+                    missing_toc_only=args.missing_toc,
+                    inspect_pdfs=args.inspect,
+                    limit=args.limit,
+                ),
+                _print_zotero,
             )
-            _emit(data, as_json=args.json, human_fn=_print_zotero)
+
+        if simple_res is not None:
+            data, human_fn = simple_res
+            _emit(data, as_json=args.json, human_fn=human_fn)
             return 0
 
         if args.command == "config":

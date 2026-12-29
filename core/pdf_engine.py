@@ -6,6 +6,7 @@ import os
 import re
 import tempfile
 import time
+import unicodedata
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -15,19 +16,19 @@ from core.backends.base import OcrBackend
 from core.models import LineBox, TocNode
 from core.toc_parser import (
     _DOT_LEADER_RE,
-    _TOC_HEADER_RE,
     _assemble_visual_lines,
-    _extract_trailing_page,
     _filter_page_noise,
     _split_columns,
     compute_page_spans,
+    extract_loose_page_token,
+    is_non_toc_list_header,
+    is_toc_header,
     normalize_toc_levels,
     parse_roman,
 )
 
 _FILENAME_UNSAFE_RE = re.compile(r'[\\/:*?"<>|\r\n\t]+')
 _SECTION_NUM_RE = re.compile(r"^([A-Z]\.\d+(?:\.\d+)*|\d+(?:\.\d+)+|\d+|[A-Z])\b", re.IGNORECASE)
-_RIGHT_STRIP_TOKEN_RE = re.compile(r"(?:^|[\s.．·•・…⋯_＿—–\-])(\d{1,4}|[ivxlcdm]{1,6})\s*$", re.IGNORECASE)
 
 RoiTuple = tuple[float, float, float, float]
 FULL_PAGE_ROI: RoiTuple = (0.0, 0.0, 1.0, 1.0)
@@ -73,7 +74,7 @@ class PageOcrCache:
     """Page-level OCR & native-text cache keyed by (page, accurate, rois) to prevent duplicate OCR."""
 
     def __init__(self) -> None:
-        self._store: dict[tuple[int, bool, tuple[RoiTuple, ...]], list[LineBox]] = {}
+        self._store: dict[tuple[int, bool, tuple[RoiTuple, ...]], tuple[list[LineBox], bool]] = {}
         self.ocr_page_ops: int = 0
         self.ocr_unique_pages: set[int] = set()
 
@@ -83,23 +84,24 @@ class PageOcrCache:
         *,
         accurate: bool,
         rois: Sequence[RoiTuple] | None = None,
+        ocr_only: bool = False,
     ) -> list[LineBox] | None:
         key_rois = _norm_roi_key(rois)
         # 1. Exact match or higher quality (accurate satisfies fast)
         for acc_cand in ((True,) if accurate else (True, False)):
             hit = self._store.get((page, acc_cand, key_rois))
-            if hit is not None:
-                return hit
+            if hit is not None and (not ocr_only or hit[1]):
+                return hit[0]
             # 2. Full-page superset hit satisfies any sub-ROI
             if key_rois != (FULL_PAGE_ROI,):
                 full_hit = self._store.get((page, acc_cand, (FULL_PAGE_ROI,)))
-                if full_hit is not None:
-                    return _filter_boxes_to_rois(full_hit, key_rois)
+                if full_hit is not None and (not ocr_only or full_hit[1]):
+                    return _filter_boxes_to_rois(full_hit[0], key_rois)
             # 3. Single top-strip superset hit (e.g. y<=0.55 satisfies y<=0.40)
             if len(key_rois) == 1 and key_rois[0][0] == 0.0 and key_rois[0][1] == 0.0 and key_rois[0][2] == 1.0:
                 req_y1 = key_rois[0][3]
-                for (p_k, a_k, r_k), val in self._store.items():
-                    if p_k == page and a_k == acc_cand and len(r_k) == 1:
+                for (p_k, a_k, r_k), (val, is_ocr) in self._store.items():
+                    if p_k == page and a_k == acc_cand and len(r_k) == 1 and (not ocr_only or is_ocr):
                         rx0, ry0, rx1, ry1 = r_k[0]
                         if rx0 == 0.0 and ry0 == 0.0 and rx1 == 1.0 and ry1 >= req_y1:
                             return _filter_boxes_to_rois(val, key_rois)
@@ -115,22 +117,28 @@ class PageOcrCache:
         from_ocr: bool = False,
     ) -> None:
         key_rois = _norm_roi_key(rois)
-        self._store[(page, accurate, key_rois)] = list(boxes)
+        self._store[(page, accurate, key_rois)] = (list(boxes), bool(from_ocr))
         if from_ocr:
             self.ocr_page_ops += 1
             self.ocr_unique_pages.add(page)
 
-    def seed_from_dict(self, boxes_by_page: dict[int, list[LineBox]], *, accurate: bool = False) -> None:
+    def seed_from_dict(
+        self,
+        boxes_by_page: dict[int, list[LineBox]],
+        *,
+        accurate: bool = False,
+        from_ocr: bool = False,
+    ) -> None:
         for p, boxes in boxes_by_page.items():
-            self._store.setdefault((int(p), accurate, (FULL_PAGE_ROI,)), list(boxes))
+            self._store.setdefault((int(p), accurate, (FULL_PAGE_ROI,)), (list(boxes), bool(from_ocr)))
 
 
 def extract_roman_anchors_from_boxes(toc_boxes: dict[int, list[LineBox]]) -> dict[int, int]:
-    """Extract {pdf_page: roman_val} from header/footer Roman numerals on TOC pages."""
+    """Extract {pdf_page: roman_val} from full-width header/footer (top/bottom 18%) Roman numerals."""
     anchors: dict[int, int] = {}
     for p, boxes in toc_boxes.items():
         for b in boxes:
-            if b.y < 0.13 or b.y > 0.87:
+            if b.y < 0.18 or b.y_bottom > 0.82:
                 for tok in b.text.strip().split():
                     rv = parse_roman(tok)
                     if rv is not None:
@@ -214,8 +222,100 @@ def extract_native_page_lines(
     return result
 
 
+def _count_illegal_control_chars(text: str) -> int:
+    """Count illegal C0/C1 control characters (excluding normal whitespace \\t, \\n, \\r, \\f)."""
+    return sum(
+        1
+        for ch in text
+        if (ord(ch) < 0x20 and ch not in ("\t", "\n", "\r", "\x0c"))
+        or (0x7F <= ord(ch) <= 0x9F)
+    )
+
+
+def _is_corrupted_text_layer(text: str) -> bool:
+    """Detect broken, garbled, or font-encrypted hidden text layers that must fall back to OS OCR.
+
+    Covers:
+    1. Unicode Private Use Area (BMP \\ue000-\\uf8ff, Supplementary PUA) & replacement chars (\\ufffd)
+       (e.g. CAJ/CNKI/Founder/Type3 PDFs lacking valid ToUnicode CMap).
+    2. Illegal C0/C1 control characters (\\x00-\\x08, \\x0b, \\x0e-\\x1f, \\x7f-\\x9f)
+       (e.g. obfuscated / broken CID font mappings).
+    3. Excessive zero-width / invisible anti-copy watermark flooding.
+    4. High density of garbled / mojibake / unassigned / ToUnicode-shifted symbol soup.
+    5. Caesar/CID-shifted ASCII gibberish (dense punctuation soup with almost no real letters/CJK).
+    """
+    if not text:
+        return False
+    ctrl_cnt = _count_illegal_control_chars(text)
+    compact = re.sub(r"\s+", "", text)
+    n = len(compact)
+    if n < 10:
+        return ctrl_cnt >= 2
+
+    if ctrl_cnt >= 4 and (ctrl_cnt / n) >= 0.012:
+        return True
+
+    pua_or_repl = 0
+    invis_cnt = 0
+    garble_cnt = 0
+    for ch in compact:
+        cp = ord(ch)
+        if (0xE000 <= cp <= 0xF8FF) or (0xF0000 <= cp <= 0x10FFFF) or cp == 0xFFFD:
+            pua_or_repl += 1
+            garble_cnt += 1
+            continue
+        if (0x200B <= cp <= 0x200F) or (0x202A <= cp <= 0x202E) or (0x2060 <= cp <= 0x206F) or cp == 0xFEFF:
+            invis_cnt += 1
+            continue
+        if 0x20 <= cp <= 0x7E:
+            continue
+        # Legitimate CJK, CJK punctuation, fullwidth forms
+        if (
+            (0x3000 <= cp <= 0x303F)
+            or (0x3400 <= cp <= 0x4DBF)
+            or (0x4E00 <= cp <= 0x9FFF)
+            or (0xF900 <= cp <= 0xFAFF)
+            or (0xFF00 <= cp <= 0xFFEF)
+        ):
+            continue
+        # Legitimate European Latin-Extended, Greek, Cyrillic, typographic ligatures (ﬁ ﬂ)
+        if (
+            (0x00C0 <= cp <= 0x024F)
+            or (0x0370 <= cp <= 0x04FF)
+            or (0xFB00 <= cp <= 0xFB06)
+        ):
+            continue
+        # Legitimate punctuation, superscripts/subscripts, arrows, math operators, geometric/math alphanumeric
+        if (
+            (0x2000 <= cp <= 0x23FF)
+            or (0x25A0 <= cp <= 0x27BF)
+            or (0x1D400 <= cp <= 0x1D7FF)
+        ):
+            continue
+        cat = unicodedata.category(ch)
+        if cat in ("Co", "Cn", "Cc", "Cs", "So", "Sk"):
+            garble_cnt += 1
+
+    if pua_or_repl >= 3 and (pua_or_repl / n) >= 0.03:
+        return True
+    if invis_cnt >= 10 and (invis_cnt / n) >= 0.05:
+        return True
+    if garble_cnt >= 10 and (garble_cnt / n) >= 0.18:
+        return True
+    if n >= 60:
+        ascii_sym = sum(
+            1
+            for ch in compact
+            if 0x21 <= ord(ch) <= 0x7E and not ch.isalnum() and ch not in ".,;:!?()-/'\"•·"
+        )
+        alnum_or_cjk = sum(1 for ch in compact if ch.isalnum() or (0x4E00 <= ord(ch) <= 0x9FFF))
+        if ascii_sym >= 15 and (ascii_sym / n) >= 0.30 and (alnum_or_cjk / n) < 0.45:
+            return True
+    return False
+
+
 def has_native_text_layer(doc: pymupdf.Document, sample_pages: Sequence[int] | None = None) -> bool:
-    """Return True if the PDF has usable native text (digital PDF vs scanned image PDF)."""
+    """Return True if the PDF has usable clean native text (rejecting scanned, broken, or font-encrypted layers)."""
     total = len(doc)
     if total == 0:
         return False
@@ -226,12 +326,27 @@ def has_native_text_layer(doc: pymupdf.Document, sample_pages: Sequence[int] | N
     if not pages:
         return False
 
-    non_empty = 0
+    clean_non_empty = 0
+    corrupted = 0
+    total_chars = 0
+    total_ascii_digits = 0
     for p in pages:
         txt = doc[p - 1].get_text("text").strip()
-        if len(re.sub(r"\s+", "", txt)) >= 20:
-            non_empty += 1
-    return non_empty >= max(1, min(3, len(pages) // 3))
+        compact = re.sub(r"\s+", "", txt)
+        if len(compact) >= 20:
+            total_chars += len(compact)
+            total_ascii_digits += sum(1 for ch in compact if "0" <= ch <= "9")
+            if _is_corrupted_text_layer(txt):
+                corrupted += 1
+            else:
+                clean_non_empty += 1
+    non_empty = clean_non_empty + corrupted
+    if corrupted >= max(2, (non_empty + 1) // 2):
+        return False
+    # Document-wide missing numeric font subset (e.g. CNKI PDFs that drop all ASCII digits 0-9 from hidden OCR layer)
+    if total >= 20 and len(pages) >= 10 and total_chars >= 1500 and total_ascii_digits < 5:
+        return False
+    return clean_non_empty >= max(1, min(3, len(pages) // 3))
 
 
 def get_pages_lines(
@@ -263,8 +378,8 @@ def get_pages_lines(
     result: dict[int, list[LineBox]] = {}
     uncached: list[int] = []
     for p in unique_pages:
-        if page_cache is not None and not force_ocr:
-            cached = page_cache.get(p, accurate=accurate, rois=eff_rois)
+        if page_cache is not None:
+            cached = page_cache.get(p, accurate=accurate, rois=eff_rois, ocr_only=force_ocr)
             if cached is not None:
                 result[p] = cached
                 continue
@@ -273,6 +388,11 @@ def get_pages_lines(
     if not uncached:
         return result, (ocr_backend.name if ocr_backend is not None else "native")
 
+    full_width_y_max = (
+        eff_rois[0][3]
+        if len(eff_rois) == 1 and eff_rois[0][0] <= 0.001 and eff_rois[0][1] <= 0.001 and eff_rois[0][2] >= 0.999
+        else None
+    )
     need_ocr: list[int] = []
     with pymupdf.open(str(pdf_path)) as doc:
         total = len(doc)
@@ -282,18 +402,14 @@ def get_pages_lines(
         if force_ocr:
             need_ocr = list(uncached)
         else:
-            native_y_max = (
-                eff_rois[0][3]
-                if len(eff_rois) == 1 and eff_rois[0][0] <= 0.001 and eff_rois[0][1] <= 0.001 and eff_rois[0][2] >= 0.999
-                else None
-            )
-            native = extract_native_page_lines(doc, uncached, y_max=native_y_max)
+            native = extract_native_page_lines(doc, uncached, y_max=full_width_y_max)
             for p in uncached:
                 raw_boxes = native.get(p, [])
                 filtered = _filter_boxes_to_rois(raw_boxes, eff_rois)
                 result[p] = filtered
-                char_count = sum(len(b.text.strip()) for b in raw_boxes)
-                if char_count < 15:
+                joined_raw = "".join(b.text.strip() for b in raw_boxes)
+                char_count = len(joined_raw)
+                if char_count < 15 or _is_corrupted_text_layer(joined_raw):
                     need_ocr.append(p)
                 elif page_cache is not None:
                     page_cache.put(p, filtered, accurate=True, rois=eff_rois, from_ocr=False)
@@ -315,17 +431,12 @@ def get_pages_lines(
                 if page_cache is not None:
                     page_cache.put(p, result[p], accurate=accurate, rois=eff_rois, from_ocr=True)
         else:
-            fallback_y_max = (
-                eff_rois[0][3]
-                if len(eff_rois) == 1 and eff_rois[0][0] <= 0.001 and eff_rois[0][1] <= 0.001 and eff_rois[0][2] >= 0.999
-                else None
-            )
             ocr_res = ocr_backend.ocr_pages(
                 pdf_path,
                 need_ocr,
                 fast=fast,
                 languages=languages,
-                y_max=fallback_y_max,
+                y_max=full_width_y_max,
             )
             for p in need_ocr:
                 raw_ocr = ocr_res.get(p, [])
@@ -333,7 +444,7 @@ def get_pages_lines(
                 if filtered_ocr or not result.get(p):
                     result[p] = filtered_ocr
                 if page_cache is not None:
-                    full_roi = (0.0, 0.0, 1.0, fallback_y_max) if fallback_y_max is not None else FULL_PAGE_ROI
+                    full_roi = (0.0, 0.0, 1.0, full_width_y_max) if full_width_y_max is not None else FULL_PAGE_ROI
                     page_cache.put(p, raw_ocr, accurate=accurate, rois=(full_roi,), from_ocr=True)
         source = ocr_backend.name
     elif need_ocr:
@@ -343,43 +454,61 @@ def get_pages_lines(
     return result, source
 
 
-def _score_toc_page(boxes: Sequence[LineBox]) -> dict[str, Any]:
-    """Compute TOC likelihood signals for a single page."""
-    has_heading = False
+def _has_toc_banner(boxes: Sequence[LineBox]) -> bool:
+    """Detect a TOC heading ('Contents', 'Table of Contents', '目录', etc.) anywhere on the page (no y/x limit)."""
+    if not boxes:
+        return False
+    for b in boxes:
+        t = b.text.strip()
+        if not t:
+            continue
+        if is_toc_header(t):
+            return True
+        # Handle running TOC header paired with a page number (e.g. "Table of Contents IV", "目录 2")
+        cleaned = re.sub(r"\b(?:\d{1,4}|[ivxlcdm]{1,6})\b", "", t, flags=re.IGNORECASE).strip()
+        if cleaned and is_toc_header(cleaned):
+            return True
+    # Also check horizontally merged visual lines across the whole page (handles wide-kerned "目   录" / "C O N T E N T S")
+    for vl in _assemble_visual_lines(boxes, col_x_min=0.0, col_x_max=1.0, col_idx=0):
+        vt = vl.text.strip()
+        if is_toc_header(vt):
+            return True
+        cleaned = re.sub(r"\b(?:\d{1,4}|[ivxlcdm]{1,6})\b", "", vt, flags=re.IGNORECASE).strip()
+        if cleaned and is_toc_header(cleaned):
+            return True
+    return False
+
+
+def _has_non_toc_list_banner(boxes: Sequence[LineBox]) -> bool:
+    """Detect non-TOC list headings (List of Figures / Tables / Symbols / 插图目录) anywhere on the page."""
+    if not boxes:
+        return False
+    for b in boxes:
+        if is_non_toc_list_header(b.text):
+            return True
+    for vl in _assemble_visual_lines(boxes, col_x_min=0.0, col_x_max=1.0, col_idx=0):
+        if is_non_toc_list_header(vl.text):
+            return True
+    return False
+
+
+def _score_toc_page(boxes: Sequence[LineBox], total_pages: int = 9999) -> dict[str, Any]:
+    """Compute universal, template-agnostic macro TOC signals for a page (zero banner coordinate restriction)."""
+    has_heading = _has_toc_banner(boxes)
+    is_non_toc_list = _has_non_toc_list_banner(boxes) and not has_heading
     roman_footer_or_header: int | None = None
 
     for b in boxes:
-        t = b.text.strip()
-        if b.y < 0.32 and _TOC_HEADER_RE.match(t):
-            has_heading = True
-        if b.y < 0.13:
-            cleaned = re.sub(r"\b(?:\d{1,4}|[ivxlcdm]{1,6})\b", "", t, flags=re.IGNORECASE).strip()
-            if _TOC_HEADER_RE.match(cleaned):
-                has_heading = True
-        if b.y < 0.13 or b.y > 0.87:
-            for tok in t.split():
+        if b.y < 0.18 or b.y_bottom > 0.82:
+            for tok in b.text.strip().split():
                 rv = parse_roman(tok)
                 if rv is not None:
                     roman_footer_or_header = rv
 
-    # Also check horizontally merged top lines (handles wide-kerned Chinese "目   录" split across boxes)
-    top_boxes = [b for b in boxes if b.y < 0.34]
-    if top_boxes and not has_heading:
-        for vl in _assemble_visual_lines(top_boxes, col_x_min=0.0, col_x_max=1.0, col_idx=0):
-            vt = vl.text.strip()
-            if _TOC_HEADER_RE.match(vt):
-                has_heading = True
-                break
-            if vl.y_top < 0.13:
-                cleaned = re.sub(r"\b(?:\d{1,4}|[ivxlcdm]{1,6})\b", "", vt, flags=re.IGNORECASE).strip()
-                if _TOC_HEADER_RE.match(cleaned):
-                    has_heading = True
-                    break
-
     filtered = _filter_page_noise(boxes)
     columns = _split_columns(filtered)
     total_vlines = 0
-    entry_lines = 0
+    num_tokens: list[tuple[int, bool]] = []
     dot_leader_lines = 0
     long_prose_lines = 0
 
@@ -391,71 +520,89 @@ def _score_toc_page(boxes: Sequence[LineBox]) -> dict[str, Any]:
             col_idx=col_idx,
         )
         total_vlines += len(vlines)
+        col_width = max(0.15, col_x_max - col_x_min)
         for vl in vlines:
-            title, book_page, _, _, _ = _extract_trailing_page(vl)
-            if _DOT_LEADER_RE.search(vl.text):
+            has_leader = bool(_DOT_LEADER_RE.search(vl.text))
+            if has_leader:
                 dot_leader_lines += 1
-            if book_page is not None and title:
-                entry_lines += 1
-            elif len(vl.text) >= 65 and not _DOT_LEADER_RE.search(vl.text):
+            rel_right = (vl.x_right - col_x_min) / col_width
+            is_right_or_sep = has_leader or vl.last_gap >= 0.03 * col_width or rel_right >= 0.65 or len(vl.text.strip()) <= 8
+            tok = extract_loose_page_token(vl.text, total_pages=total_pages) if is_right_or_sep else None
+            if tok is not None:
+                num_tokens.append(tok)
+            elif len(vl.text) >= 65 and not has_leader:
                 long_prose_lines += 1
 
-    density = entry_lines / max(1, total_vlines)
+    num_count = len(num_tokens)
+    mono_pairs = 0
+    total_pairs = max(0, num_count - 1)
+    for i in range(total_pairs):
+        v1, r1 = num_tokens[i]
+        v2, r2 = num_tokens[i + 1]
+        if (r1 and not r2) or (r1 == r2 and v2 >= v1):
+            mono_pairs += 1
+    mono_ratio = (mono_pairs / total_pairs) if total_pairs > 0 else 0.0
+    first_num = next((v for v, is_r in num_tokens if not is_r), None)
+    arabic_nums = [v for v, is_r in num_tokens if not is_r]
+    max_num = max(arabic_nums) if arabic_nums else None
+
+    density = num_count / max(1, total_vlines)
+    is_toc_start = (not is_non_toc_list) and (
+        (has_heading and long_prose_lines <= 4)
+        or (num_count >= 4 and mono_ratio >= 0.55 and density >= 0.20 and long_prose_lines <= 3)
+        or (dot_leader_lines >= 4 and long_prose_lines <= 3)
+    )
+    is_toc_cont = (not is_non_toc_list) and (
+        (has_heading and long_prose_lines <= 4)
+        or (num_count >= 2 and mono_ratio >= 0.50 and density >= 0.20 and long_prose_lines <= 3)
+        or (dot_leader_lines >= 3 and long_prose_lines <= 3)
+    )
     return {
         "has_heading": has_heading,
-        "entry_lines": entry_lines,
+        "is_non_toc_list": is_non_toc_list,
+        "entry_lines": num_count,
+        "count": num_count,
+        "first_num": first_num,
+        "max_num": max_num,
+        "mono_ratio": round(mono_ratio, 3),
         "total_lines": total_vlines,
         "dot_leader_lines": dot_leader_lines,
         "long_prose_lines": long_prose_lines,
         "density": density,
         "roman_page": roman_footer_or_header,
+        "is_toc": is_toc_start,
+        "is_toc_cont": is_toc_cont,
     }
 
 
 def _score_right_strip_probe(boxes: Sequence[LineBox], total_pages: int) -> dict[str, Any]:
-    """Score a lightweight right-25%-strip (+ optional top banner) .fast probe for TOC features."""
-    has_heading = False
+    """Score a narrow strip probe using universal signals (no banner coordinate limit, no y_span cliff)."""
+    has_heading = _has_toc_banner(boxes)
+    is_non_toc_list = _has_non_toc_list_banner(boxes) and not has_heading
     roman_page: int | None = None
     tokens: list[tuple[float, int, bool]] = []  # (y_center, numeric_val, is_roman)
+    dot_leader_lines = 0
 
     for b in boxes:
         t = b.text.strip()
         if not t:
             continue
-        if b.y < 0.30 and _TOC_HEADER_RE.match(t):
-            has_heading = True
-        if b.y < 0.13:
-            cleaned = re.sub(r"\b(?:\d{1,4}|[ivxlcdm]{1,6})\b", "", t, flags=re.IGNORECASE).strip()
-            if _TOC_HEADER_RE.match(cleaned):
-                has_heading = True
-        if b.y < 0.11 or b.y > 0.89:
+        if b.y < 0.18 or b.y_bottom > 0.82:
             for tok in t.split():
                 rv = parse_roman(tok)
                 if rv is not None:
                     roman_page = rv
-            continue
+            # Skip isolated header/footer page numbers from body count, but keep lines with titles/leaders
+            if len(t.split()) <= 1:
+                continue
 
-        # Only consider tokens sitting in the page-number strip (x_right >= 0.72 or middle-column probe)
-        if b.x_right < 0.35:
-            continue
-        # Reject long body prose lines when probing narrow strips
-        if len(t) > 18 and not _DOT_LEADER_RE.search(t):
-            continue
-        m = _RIGHT_STRIP_TOKEN_RE.search(t)
-        if not m:
-            continue
-        tok = m.group(1)
-        if tok.isdigit():
-            val = int(tok)
-            if 1 <= val <= max(total_pages + 50, 999):
-                tokens.append((b.y_center, val, False))
-        else:
-            rv = parse_roman(tok)
-            if rv is not None:
-                tokens.append((b.y_center, rv, True))
+        if _DOT_LEADER_RE.search(t):
+            dot_leader_lines += 1
+        tok_res = extract_loose_page_token(t, total_pages=total_pages)
+        if tok_res is not None:
+            tokens.append((b.y_center, tok_res[0], tok_res[1]))
 
     tokens.sort(key=lambda item: item[0])
-    # Deduplicate tokens sitting on nearly the same baseline
     dedup: list[tuple[float, int, bool]] = []
     for item in tokens:
         if not dedup or abs(item[0] - dedup[-1][0]) > 0.008:
@@ -464,7 +611,6 @@ def _score_right_strip_probe(boxes: Sequence[LineBox], total_pages: int) -> dict
             dedup[-1] = item
 
     count = len(dedup)
-    y_span = (dedup[-1][0] - dedup[0][0]) if count >= 2 else 0.0
     mono_pairs = 0
     total_pairs = max(0, count - 1)
     for i in range(total_pairs):
@@ -474,18 +620,22 @@ def _score_right_strip_probe(boxes: Sequence[LineBox], total_pages: int) -> dict
             mono_pairs += 1
     mono_ratio = (mono_pairs / total_pairs) if total_pairs > 0 else 0.0
 
-    first_num = dedup[0][1] if dedup and not dedup[0][2] else None
-    is_toc = (
-        (count >= 4 and y_span >= 0.12 and mono_ratio >= 0.55)
-        or (count >= 6 and y_span >= 0.15 and mono_ratio >= 0.45)
-        or (has_heading and count >= 2)
+    arabic_strip = [v for _, v, is_r in dedup if not is_r]
+    first_num = arabic_strip[0] if arabic_strip else None
+    max_num = max(arabic_strip) if arabic_strip else None
+    is_toc = (not is_non_toc_list) and (
+        has_heading
+        or (count >= 4 and mono_ratio >= 0.55)
+        or (dot_leader_lines >= 4)
     )
     return {
         "is_toc": is_toc,
         "has_heading": has_heading,
+        "is_non_toc_list": is_non_toc_list,
         "count": count,
         "first_num": first_num,
-        "y_span": round(y_span, 3),
+        "max_num": max_num,
+        "dot_leader_lines": dot_leader_lines,
         "mono_ratio": round(mono_ratio, 3),
         "roman_page": roman_page,
     }
@@ -517,26 +667,25 @@ def detect_toc_pages(
             page_boxes = {}
 
     is_scanned = not native_ok
+    def _pick_toc_start(ordered_pages: Sequence[int], score_map: dict[int, dict[str, Any]]) -> int | None:
+        for pg in ordered_pages:
+            s = score_map[pg]
+            if s["has_heading"] and s["long_prose_lines"] <= 4:
+                return pg
+        for pg in ordered_pages:
+            if score_map[pg]["is_toc"]:
+                return pg
+        return None
+
     if not is_scanned:
         if page_cache is not None:
             for p, boxes in page_boxes.items():
                 page_cache.put(p, boxes, accurate=True, rois=(FULL_PAGE_ROI,), from_ocr=False)
+        initial_pages = list(range(1, len(page_boxes) + 1))
         scores: dict[int, dict[str, Any]] = {
-            p: _score_toc_page(page_boxes.get(p, [])) for p in range(1, len(page_boxes) + 1)
+            p: _score_toc_page(page_boxes.get(p, []), total_pages=total_pages) for p in initial_pages
         }
-        start_page: int | None = None
-        for p in range(1, len(page_boxes) + 1):
-            s = scores[p]
-            nxt_entries = scores.get(p + 1, {}).get("entry_lines", 0)
-            if s["has_heading"] and (s["entry_lines"] >= 3 or (s["entry_lines"] >= 1 and nxt_entries >= 4)):
-                start_page = p
-                break
-        if start_page is None:
-            for p in range(1, len(page_boxes) + 1):
-                s = scores[p]
-                if s["entry_lines"] >= 6 and s["density"] >= 0.40 and s["long_prose_lines"] <= 2:
-                    start_page = p
-                    break
+        start_page = _pick_toc_start(initial_pages, scores)
         if start_page is None:
             return {
                 "found": False,
@@ -563,15 +712,8 @@ def detect_toc_pages(
                 for ep in ext_pages:
                     if page_cache is not None:
                         page_cache.put(ep, page_boxes.get(ep, []), accurate=True, rois=(FULL_PAGE_ROI,), from_ocr=False)
-                    scores[ep] = _score_toc_page(page_boxes.get(ep, []))
-            s = scores[p]
-            is_cont = (
-                (s["entry_lines"] >= 4 and s["density"] >= 0.30 and s["long_prose_lines"] <= 3)
-                or (s["entry_lines"] >= 6 and s["density"] >= 0.20 and s["long_prose_lines"] <= 2)
-                or (s["entry_lines"] >= 2 and s["density"] >= 0.35 and s["long_prose_lines"] == 0)
-                or (s["has_heading"] and s["entry_lines"] >= 2)
-            )
-            if is_cont:
+                    scores[ep] = _score_toc_page(page_boxes.get(ep, []), total_pages=total_pages)
+            if scores[p]["is_toc_cont"]:
                 end_page = p
                 p += 1
             else:
@@ -594,19 +736,18 @@ def detect_toc_pages(
             "toc_probe_ms": round((time.perf_counter() - t0) * 1000.0, 2),
         }
 
-    # Scanned PDF path: streaming .fast right-25%-strip probe with SEARCHING -> IN_TOC -> DONE state machine
+    # Scanned PDF path: streaming .fast full-page probe (p1..15, zero banner coordinate limits!) + early stop
     if ocr_backend is None:
         raise RuntimeError("Scanned PDF detected and no OCR backend available")
 
     supports_rois = _backend_supports_rois(ocr_backend)
-    right_strip_roi: tuple[RoiTuple, ...] = ((0.75, 0.0, 1.0, 1.0),)
-    right_plus_top_rois: tuple[RoiTuple, ...] = ((0.75, 0.0, 1.0, 1.0), (0.0, 0.0, 1.0, 0.22))
-    mid_strip_roi: tuple[RoiTuple, ...] = ((0.38, 0.08, 0.54, 0.92),)
+    wide_right_roi: tuple[RoiTuple, ...] = ((0.65, 0.0, 1.0, 1.0),)
 
     state = "SEARCHING"
     start_page = None
     end_page = None
     start_probe: dict[str, Any] = {}
+    max_seen_toc_num = 0
     consecutive_misses = 0
     probed_pages = 0
     roman_anchors: dict[int, int] = {}
@@ -621,8 +762,9 @@ def detect_toc_pages(
         batch_end = min(hard_cap if state == "IN_TOC" else search_cap, cur + batch_size - 1)
         batch_pages = list(range(cur, batch_end + 1))
 
-        # Pages 1..15 also include top 22% banner strip to catch 1-page short TOCs with "Contents"
-        use_rois = right_plus_top_rois if cur <= 15 else right_strip_roi
+        # Pages 1..15 (and all IN_TOC pages): scan FULL PAGE so TOC banners at ANY coordinate are never clipped
+        use_full_fast = cur <= 15 or state == "IN_TOC"
+        use_rois = (FULL_PAGE_ROI,) if use_full_fast else wide_right_roi
         if supports_rois:
             batch_boxes = ocr_backend.ocr_pages(
                 pdf_path,
@@ -644,57 +786,34 @@ def detect_toc_pages(
 
         for p in batch_pages:
             boxes = batch_boxes.get(p, [])
-            if supports_rois:
-                probe = _score_right_strip_probe(boxes, total_pages)
-                if state == "IN_TOC" and not probe["is_toc"] and probe["count"] >= 2 and probe["mono_ratio"] >= 0.50:
-                    probe["is_toc"] = True
-            else:
-                full_s = _score_toc_page(boxes)
-                is_cont_full = (
-                    state == "IN_TOC"
-                    and full_s["entry_lines"] >= 2
-                    and full_s["density"] >= 0.35
-                    and full_s["long_prose_lines"] == 0
-                )
+            if use_full_fast or not supports_rois:
+                full_s = _score_toc_page(boxes, total_pages=total_pages)
                 probe = {
-                    "is_toc": (
-                        is_cont_full
-                        or (full_s["has_heading"] and full_s["entry_lines"] >= 2)
-                        or (full_s["entry_lines"] >= 4 and full_s["density"] >= 0.30 and full_s["long_prose_lines"] <= 3)
-                    ),
+                    "is_toc": full_s["is_toc_cont"] if state == "IN_TOC" else full_s["is_toc"],
                     "has_heading": full_s["has_heading"],
-                    "count": full_s["entry_lines"],
-                    "first_num": None,
+                    "count": full_s["count"],
+                    "first_num": full_s["first_num"],
+                    "max_num": full_s["max_num"],
+                    "dot_leader_lines": full_s["dot_leader_lines"],
                     "roman_page": full_s["roman_page"],
                 }
-
-            # Short 1-page Chinese TOC fallback (pages 1..15 with 1..3 right-strip numbers): check top 25% CJK banner
-            if supports_rois and state == "SEARCHING" and p <= 15 and not probe["is_toc"] and 1 <= probe["count"] <= 3:
-                top_boxes = ocr_backend.ocr_pages(
-                    pdf_path,
-                    [p],
-                    fast=True,
-                    rois=((0.0, 0.0, 1.0, 0.25),),
-                )  # type: ignore[call-arg]
-                probed_pages += 1
-                merged_p = boxes + top_boxes.get(p, [])
-                probe = _score_right_strip_probe(merged_p, total_pages)
-
-            # 2-column short tail page guard: only if isolated right-aligned page numbers appear in middle gutter
-            if supports_rois and state == "IN_TOC" and not probe["is_toc"] and consecutive_misses == 0:
-                mid_boxes = ocr_backend.ocr_pages(
-                    pdf_path,
-                    [p],
-                    fast=True,
-                    languages=["en-US"],
-                    rois=mid_strip_roi,
-                )  # type: ignore[call-arg]
-                probed_pages += 1
-                # Filter to isolated short page-number boxes only (never body prose/formulas)
-                iso_mid = [b for b in mid_boxes.get(p, []) if len(b.text.strip()) <= 8]
-                mid_probe = _score_right_strip_probe(iso_mid, total_pages)
-                if mid_probe["count"] >= 3 and mid_probe["y_span"] >= 0.12 and mid_probe["mono_ratio"] >= 0.70:
+            else:
+                probe = _score_right_strip_probe(boxes, total_pages)
+                if state == "IN_TOC" and not probe["is_toc"] and not probe.get("is_non_toc_list") and probe["count"] >= 2 and probe["mono_ratio"] >= 0.50:
                     probe["is_toc"] = True
+
+            # Universal cross-page monotonicity guard: once TOC pages have reached >= 20, a headless/leaderless
+            # page whose max number drops below half of what was already seen is body text (e.g. Ch 0/1), not TOC.
+            if (
+                state == "IN_TOC"
+                and probe["is_toc"]
+                and max_seen_toc_num >= 20
+                and not probe.get("has_heading")
+                and (probe.get("dot_leader_lines") or 0) < 3
+                and probe.get("max_num") is not None
+                and int(probe["max_num"]) < max_seen_toc_num * 0.5
+            ):
+                probe["is_toc"] = False
 
             if probe["is_toc"]:
                 if state == "SEARCHING":
@@ -706,6 +825,8 @@ def detect_toc_pages(
                 else:
                     end_page = p
                     consecutive_misses = 0
+                if probe.get("max_num") is not None:
+                    max_seen_toc_num = max(max_seen_toc_num, int(probe["max_num"]))
                 if probe.get("roman_page") is not None:
                     roman_anchors[p] = int(probe["roman_page"])
             elif state == "IN_TOC":
@@ -716,25 +837,98 @@ def detect_toc_pages(
 
         cur = batch_end + 1
 
-    # Backward 1-2 page guard: if .fast missed an opening TOC page with sparse 1-digit numbers (e.g. 1,2,4,6,8),
-    # verify start_page - 1 on the right-25% strip in .accurate (~60ms) whenever start_page lacks heading or starts > page 3.
+    def _ocr_accurate_full(pages_to_scan: Sequence[int]) -> dict[int, list[LineBox]]:
+        nonlocal probed_pages
+        if supports_rois:
+            res = ocr_backend.ocr_pages(
+                pdf_path,
+                pages_to_scan,
+                fast=False,
+                rois=(FULL_PAGE_ROI,),
+            )  # type: ignore[call-arg]
+        else:
+            res = ocr_backend.ocr_pages(pdf_path, pages_to_scan, fast=False)
+        probed_pages += len(pages_to_scan)
+        return res
+
+    # Wide-net fallback: if fast probe found nothing OR only a weak single-page fluke without a TOC banner
+    # (e.g. Chinese "目录" invisible to en-US .fast, or blurry scans), scan pages 1..15 FULL PAGE in .accurate
+    # (zero coordinate restriction!) and cache every full page so Step 2 reuses TOC pages with zero duplicate OCR.
+    is_weak_single = (
+        start_page is not None
+        and start_page == end_page
+        and not start_probe.get("has_heading")
+    )
+    if start_page is None or is_weak_single:
+        fallback_limit = min(15, total_pages)
+        fallback_pages = list(range(1, fallback_limit + 1))
+        fb_boxes = _ocr_accurate_full(fallback_pages)
+        if page_cache is not None:
+            for bp_num in fallback_pages:
+                page_cache.put(bp_num, fb_boxes.get(bp_num, []), accurate=True, rois=(FULL_PAGE_ROI,), from_ocr=True)
+
+        fb_scores = {
+            bp_num: _score_toc_page(fb_boxes.get(bp_num, []), total_pages=total_pages)
+            for bp_num in fallback_pages
+        }
+        fb_start = _pick_toc_start(fallback_pages, fb_scores)
+
+        if fb_start is not None:
+            b_end = fb_start
+            b_misses = 0
+            walk_cap = min(hard_cap, fb_start + 15)
+            walk_cur = fb_start + 1
+            while walk_cur <= walk_cap:
+                if walk_cur in fb_scores:
+                    batch_scores = [(walk_cur, fb_scores[walk_cur])]
+                    next_cur = walk_cur + 1
+                else:
+                    w_end = min(walk_cap, walk_cur + 2)
+                    w_pages = list(range(walk_cur, w_end + 1))
+                    w_boxes = _ocr_accurate_full(w_pages)
+                    batch_scores = []
+                    for wp in w_pages:
+                        boxes_wp = w_boxes.get(wp, [])
+                        if page_cache is not None:
+                            page_cache.put(wp, boxes_wp, accurate=True, rois=(FULL_PAGE_ROI,), from_ocr=True)
+                        batch_scores.append((wp, _score_toc_page(boxes_wp, total_pages=total_pages)))
+                    next_cur = w_end + 1
+
+                for wp, sc in batch_scores:
+                    if sc["is_toc_cont"]:
+                        b_end = wp
+                        b_misses = 0
+                        if sc.get("roman_page") is not None:
+                            roman_anchors[wp] = int(sc["roman_page"])
+                    else:
+                        b_misses += 1
+                        if b_misses >= 2:
+                            break
+                if b_misses >= 2:
+                    break
+                walk_cur = next_cur
+            start_page = fb_start
+            end_page = b_end
+            start_probe = fb_scores[fb_start]
+
+    # Backward 1-2 page guard: check start_page - 1 (FULL PAGE in .accurate, cached for zero duplicate OCR!)
+    # whenever start_page lacks an explicit banner OR starts past page 3 (e.g. .fast missed an opening TOC page).
     if (
-        supports_rois
-        and start_page is not None
+        start_page is not None
         and start_page > 1
         and (not start_probe.get("has_heading") or (start_probe.get("first_num") or 99) > 3)
     ):
         for back_p in (start_page - 1, start_page - 2):
             if back_p < 1:
                 break
-            back_boxes = ocr_backend.ocr_pages(
-                pdf_path,
-                [back_p],
-                fast=False,
-                rois=right_strip_roi,
-            )  # type: ignore[call-arg]
-            probed_pages += 1
-            bp_probe = _score_right_strip_probe(back_boxes.get(back_p, []), total_pages)
+            cached_back = page_cache.get(back_p, accurate=True, rois=(FULL_PAGE_ROI,)) if page_cache is not None else None
+            if cached_back is not None:
+                b_boxes = cached_back
+            else:
+                b_boxes = _ocr_accurate_full([back_p]).get(back_p, [])
+                if page_cache is not None:
+                    page_cache.put(back_p, b_boxes, accurate=True, rois=(FULL_PAGE_ROI,), from_ocr=True)
+            bp_probe = _score_toc_page(b_boxes, total_pages=total_pages)
             if bp_probe["is_toc"]:
                 start_page = back_p
                 if bp_probe.get("roman_page") is not None:
@@ -819,6 +1013,18 @@ def write_bookmarks_and_labels(
 
     save_mode = "explicit_output"
     tmp_path: Path | None = None
+
+    def _save_temp(active_doc: pymupdf.Document, target: Path) -> Path:
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=f".{target.stem}_",
+            suffix=".pdf.tmp",
+            dir=str(target.parent),
+        )
+        os.close(fd)
+        tp = Path(tmp_name)
+        active_doc.save(str(tp), garbage=3, deflate=True, encryption=pymupdf.PDF_ENCRYPT_KEEP)
+        return tp
+
     try:
         need_atomic_fallback = False
         orig_size = src.stat().st_size if in_place else None
@@ -839,36 +1045,18 @@ def write_bookmarks_and_labels(
                 labels_written = True
 
             if in_place:
-                can_incr = bool(doc.can_save_incrementally())
-                saved_incr = False
-                if can_incr:
+                if bool(doc.can_save_incrementally()):
                     try:
                         doc.saveIncr()
                         save_mode = "incremental"
-                        saved_incr = True
                     except (RuntimeError, OSError):
-                        saved_incr = False
                         need_atomic_fallback = True
                 else:
-                    fd, tmp_name = tempfile.mkstemp(
-                        prefix=f".{src.stem}_",
-                        suffix=".pdf.tmp",
-                        dir=str(src.parent),
-                    )
-                    os.close(fd)
-                    tmp_path = Path(tmp_name)
-                    doc.save(str(tmp_path), garbage=3, deflate=True, encryption=pymupdf.PDF_ENCRYPT_KEEP)
+                    tmp_path = _save_temp(doc, src)
                     save_mode = "atomic_replace"
             else:
                 dest.parent.mkdir(parents=True, exist_ok=True)
-                fd, tmp_name = tempfile.mkstemp(
-                    prefix=f".{dest.stem}_",
-                    suffix=".pdf.tmp",
-                    dir=str(dest.parent),
-                )
-                os.close(fd)
-                tmp_path = Path(tmp_name)
-                doc.save(str(tmp_path), garbage=3, deflate=True, encryption=pymupdf.PDF_ENCRYPT_KEEP)
+                tmp_path = _save_temp(doc, dest)
                 save_mode = "explicit_output"
 
         if need_atomic_fallback:
@@ -879,14 +1067,7 @@ def write_bookmarks_and_labels(
                 doc2.set_toc(toc_rows, collapse=2)
                 if labels_written:
                     doc2.set_page_labels(_build_page_labels(offset, total_pages, roman_start_page=roman_start_page))
-                fd, tmp_name = tempfile.mkstemp(
-                    prefix=f".{src.stem}_",
-                    suffix=".pdf.tmp",
-                    dir=str(src.parent),
-                )
-                os.close(fd)
-                tmp_path = Path(tmp_name)
-                doc2.save(str(tmp_path), garbage=3, deflate=True, encryption=pymupdf.PDF_ENCRYPT_KEEP)
+                tmp_path = _save_temp(doc2, src)
                 save_mode = "atomic_replace"
 
         if tmp_path is not None:

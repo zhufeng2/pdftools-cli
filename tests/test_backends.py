@@ -247,6 +247,12 @@ def test_llm_token_budget_guard_prompts_and_respects_confirmation(monkeypatch: p
     assert len(out) == len(huge_nodes)
     assert len(seen_prompt) == 1 and seen_prompt[0][0] > 500 and seen_prompt[0][2] == "qwen3.8-flash"
 
+    # 3. Unattended heavy full-rewrite (>2200 est output tokens, ~12-15s+) is blocked without confirmation
+    unattended = GlmLlmBackend(api_key="sk-test", model="qwen3.8-flash", max_input_tokens=6000)
+    heavy_lines = [f"1|1.{i} Section Title  {i}" for i in range(1, 150)]  # 149 * 22 = 3278 est out > 2200
+    with pytest.raises(TokenBudgetExceededError, match="slow LLM rewrite"):
+        unattended.refine_compact_lines(heavy_lines, total_pages=500)
+
 
 def test_windows_winrt_text_cleanup_and_two_column_gutter_split() -> None:
     assert _clean_winrt_text("第 1 章 光 学 原 理") == "第1章 光学原理"

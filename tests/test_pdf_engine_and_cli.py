@@ -302,3 +302,63 @@ def test_detect_toc_pages_scanned_early_stop_and_page_cache(tmp_path: Path) -> N
     cache.put(20, [LineBox("partial", 0.1, 0.1, 0.2, 0.02, page=20)], accurate=True, rois=((0.0, 0.0, 1.0, 0.9996),))
     assert cache.get(20, accurate=True) is None
     assert cache.get(20, accurate=True, rois=((0.0, 0.0, 1.0, 0.9996),)) is not None
+
+    # ocr_only=True must bypass native-text cache entries while reusing genuine OCR cache entries
+    cache.put(21, [LineBox("native_corrupt", 0.1, 0.1, 0.2, 0.02, page=21)], accurate=True, from_ocr=False)
+    assert cache.get(21, accurate=True, ocr_only=False) is not None
+    assert cache.get(21, accurate=True, ocr_only=True) is None
+    cache.put(22, [LineBox("ocr_clean", 0.1, 0.1, 0.2, 0.02, page=22)], accurate=True, from_ocr=True)
+    assert cache.get(22, accurate=True, ocr_only=True) is not None
+
+    # Corrupted / encrypted hidden text layers must fall back to OCR while preserving clean scientific PDFs
+    from core.pdf_engine import _is_corrupted_text_layer, _score_toc_page
+
+    assert _is_corrupted_text_layer("\ue5ce祸旋光束\ue5d2传输特性\ue5ce研究\ue5e5") is True
+    assert _is_corrupted_text_layer("量子理论认为\x04光是一群\x04光子组成的\x04基本\x04粒子") is True
+    # Isolated LaTeX bullet / math delimiter control glyph in a long clean page must NOT trigger false positive
+    assert _is_corrupted_text_layer(("Clean scientific paragraph with normal equations and text. " * 25) + "\x02\x12") is False
+    assert _is_corrupted_text_layer("Normal\u200b\u200c\u200d\u200b\u200b\u200c\u200d\u200b\u200b\u200c\u200dtext") is True
+    assert _is_corrupted_text_layer("$%&*+@#$^~`|\\<>{}[]#$%&*+@#$^~`|\\<>{}[]#$%&*+@#$^~`|\\<>{}[]abc123") is True
+    assert _is_corrupted_text_layer("1 Signals and Ampli\ufb01ers with clean digital text") is False
+    assert _is_corrupted_text_layer("Schrödinger & Poincaré wave equation: ∫ ψ*(x) ∂²ψ/∂x² dx = λ∑αᵢ") is False
+
+    # Banner anywhere on the page (e.g. y=0.55) must still be recognized without y-coordinate clipping
+    low_banner_boxes = [
+        LineBox("Table of Contents", 0.30, 0.55, 0.40, 0.04, page=3),
+        LineBox("1 Intro", 0.12, 0.65, 0.30, 0.02, page=3),
+        LineBox("{1}", 0.85, 0.65, 0.05, 0.02, page=3),
+    ]
+    sc_low = _score_toc_page(low_banner_boxes, total_pages=100)
+    assert sc_low["has_heading"] is True
+    assert sc_low["is_toc"] is True
+
+    # Non-TOC list pages (List of Figures / 插图目录) must be rejected
+    lof_boxes = [
+        LineBox("List of Figures", 0.30, 0.15, 0.40, 0.04, page=4),
+        LineBox("Fig 1.1 Beam profile .... 5", 0.12, 0.25, 0.76, 0.02, page=4),
+        LineBox("Fig 1.2 Lens .... 12", 0.12, 0.30, 0.76, 0.02, page=4),
+        LineBox("Fig 2.1 Grating .... 25", 0.12, 0.35, 0.76, 0.02, page=4),
+        LineBox("Fig 2.2 Mirror .... 38", 0.12, 0.40, 0.76, 0.02, page=4),
+    ]
+    sc_lof = _score_toc_page(lof_boxes, total_pages=100)
+    assert sc_lof["is_non_toc_list"] is True
+    assert sc_lof["is_toc"] is False
+
+
+def test_out_of_range_aborts_by_default_and_writes_with_force(tmp_path: Path) -> None:
+    """Out-of-range bookmarks abort safely by default, but succeed with clamped pages when --force is passed."""
+    pdf_path = _make_synthetic_digital_book(tmp_path / "oor_book.pdf", offset=8)
+    # Use a manual oversized offset (50) so late entries exceed 73 pages
+    svc = PdfTocService()
+    res_abort = svc.auto(pdf_path, offset=50, dry_run=False, force=False, llm_mode="off")
+    assert res_abort["status"] == "aborted_out_of_range"
+    assert res_abort["verification"]["out_of_range_issues"]
+    assert res_abort["write"] is None
+
+    out_copy = tmp_path / "oor_forced.pdf"
+    res_force = svc.auto(pdf_path, offset=50, output_path=out_copy, dry_run=False, force=True, llm_mode="off")
+    assert res_force["status"] == "written"
+    assert res_force["write"] is not None
+    assert any("clamped" in w for w in res_force["verification"]["warnings"])
+    out_nodes, total_p = get_outline(out_copy)
+    assert out_nodes and all(1 <= n.pdf_page <= total_p for n in out_nodes)

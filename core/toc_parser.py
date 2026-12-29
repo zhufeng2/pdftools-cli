@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from bisect import bisect_right
 import re
+import unicodedata
 from dataclasses import dataclass
 from typing import Sequence
 
@@ -16,10 +17,93 @@ _ROMAN_RE = re.compile(
 )
 _ROMAN_VAL = {"i": 1, "v": 5, "x": 10, "l": 50, "c": 100, "d": 500, "m": 1000}
 
-_TOC_HEADER_RE = re.compile(
-    r"^(?:table\s+of\s+contents|brief\s+contents|contents|[目月日]\s*[录次])$",
-    re.IGNORECASE,
+_CANON_STRIP_RE = re.compile(r"[^a-z0-9\u4e00-\u9fff]+")
+_TOC_HEADER_CANON = frozenset(
+    {
+        "contents",
+        "tableofcontents",
+        "briefcontents",
+        "brieftableofcontents",
+        "目录",
+        "目次",
+        "月录",
+        "日录",
+    }
 )
+_NON_TOC_LIST_CANON = frozenset(
+    {
+        "listoffigures",
+        "listoftables",
+        "listofsymbols",
+        "listofabbreviations",
+        "listofillustrations",
+        "listofalgorithms",
+        "figures",
+        "tables",
+        "插图目录",
+        "附表目录",
+        "图目录",
+        "表目录",
+        "图表目录",
+        "符号表",
+        "缩略语表",
+    }
+)
+
+
+def canonicalize_for_match(text: str) -> str:
+    """Space- and punctuation-free NFKC lowercase form for spacing/ligature-immune matching."""
+    return _CANON_STRIP_RE.sub("", unicodedata.normalize("NFKC", text).lower())
+
+
+def is_toc_header(text: str) -> bool:
+    """Return True if text is a TOC banner/header regardless of letter-spacing or missing spaces."""
+    return canonicalize_for_match(text) in _TOC_HEADER_CANON
+
+
+def is_non_toc_list_header(text: str) -> bool:
+    """Return True if text is an explicit non-TOC list banner (List of Figures/Tables/Symbols)."""
+    return canonicalize_for_match(text) in _NON_TOC_LIST_CANON
+
+
+_OUTER_DECOR_CHARS = "()（）[]【】{}<>《》「」『』〈〉·•・.．…⋯_＿—–-:,;\"'“”‘’"
+
+
+def extract_loose_page_token(text: str, *, total_pages: int = 9999) -> tuple[int, bool] | None:
+    """Universal format-agnostic trailing page token extractor: returns (page_num, is_roman) or None.
+
+    Strips arbitrary outer decorative punctuation around the trailing token (e.g. '66', '(66)', '[66]',
+    '-66-', '（iv）') without relying on book-specific wrapper regexes.
+    """
+    t = _DOT_LEADER_RE.sub(" ", text).strip()
+    if not t:
+        return None
+    # Reject dotted section numbers like "1.2.3" at line end
+    if re.search(r"\d+\.\d+\s*$", t):
+        return None
+    parts = t.split()
+    if not parts:
+        return None
+    last_tok = parts[-1].strip(_OUTER_DECOR_CHARS)
+    # Also support CJK title directly glued to trailing digits (e.g. "第一章绪论12")
+    if not last_tok:
+        return None
+    if not (last_tok.isascii() and last_tok.isdigit()) and parse_roman(last_tok) is None:
+        m_cjk = re.search(r"[\u4e00-\u9fff](\d{1,4})$", last_tok, re.ASCII)
+        if m_cjk:
+            last_tok = m_cjk.group(1)
+        else:
+            return None
+    if last_tok.isascii() and last_tok.isdigit():
+        val = int(last_tok)
+        if 1 <= val <= max(total_pages + 50, 999):
+            return val, False
+        return None
+    # Front-matter Roman page numbers are small (i..xxxix); ignore bare math variables/OCR noise like 'l', 'c', 'd', 'm'
+    rv = parse_roman(last_tok, max_value=40)
+    if rv is not None and not (len(last_tok) == 1 and last_tok.lower() not in ("i", "v", "x")):
+        return rv, True
+    return None
 _DOT_LEADER_RE = re.compile(
     r"(?:\s*(?:[…⋯]+|[.．·•・_＿]{2,})\s*|\s*(?:[.．·•・]\s+){2,}[.．·•・]?\s*|\s*[—–\-]{3,}\s*)"
 )
@@ -100,38 +184,35 @@ def _is_isolated_page_num(text: str) -> bool:
 
 def _is_toc_running_header(text: str) -> bool:
     cleaned = re.sub(r"\b(?:\d{1,4}|[ivxlcdm]{1,6})\b", "", text, flags=re.IGNORECASE)
-    cleaned = re.sub(r"[\s\-–—·•|]+", " ", cleaned).strip()
-    if not cleaned:
-        return False
-    return bool(_TOC_HEADER_RE.match(cleaned))
+    return is_toc_header(cleaned)
 
 
 def _filter_page_noise(boxes: Sequence[LineBox]) -> list[LineBox]:
-    """Remove top/bottom running headers, page numbers, and standalone Contents banners."""
+    """Remove top/bottom running headers, page numbers, and standalone Contents banners (at any y)."""
     non_empty = [b for b in boxes if b.text.strip()]
     all_rows = _group_horizontal_rows(non_empty)
 
-    # Identify row-level banners/running headers and standalone topmost/bottommost page numbers
-    # without deleting right-aligned TOC page numbers that share a baseline with entry titles.
+    # Identify row-level TOC banners (no y-coordinate restriction!) and top/bottom running headers/page nums
+    # (height-only generous band < 0.18 / > 0.82, full width) without deleting right-aligned TOC page numbers.
     noise_box_ids: set[int] = set()
     last_row_idx = len(all_rows) - 1
     for row_idx, vl_row in enumerate(all_rows):
         row_min_y = min(b.y for b in vl_row)
+        row_max_y = max(b.y_bottom for b in vl_row)
         merged_row = " ".join(b.text.strip() for b in vl_row)
-        if row_min_y < 0.33 and (
-            _TOC_HEADER_RE.match(merged_row)
-            or (row_min_y < 0.13 and _is_toc_running_header(merged_row))
+        if is_toc_header(merged_row) or (
+            (row_min_y < 0.18 or row_max_y > 0.82) and _is_toc_running_header(merged_row)
         ):
             for b in vl_row:
                 noise_box_ids.add(id(b))
             continue
 
-        if row_idx == 0 and row_min_y < 0.12 and all(_is_isolated_page_num(b.text) for b in vl_row):
+        if row_idx == 0 and row_min_y < 0.18 and all(_is_isolated_page_num(b.text) for b in vl_row):
             for b in vl_row:
                 noise_box_ids.add(id(b))
             continue
 
-        if row_idx == last_row_idx and row_min_y > 0.87 and all(_is_isolated_page_num(b.text) for b in vl_row):
+        if row_idx == last_row_idx and row_max_y > 0.82 and all(_is_isolated_page_num(b.text) for b in vl_row):
             for b in vl_row:
                 noise_box_ids.add(id(b))
 
@@ -142,9 +223,9 @@ def _filter_page_noise(boxes: Sequence[LineBox]) -> list[LineBox]:
         t = b.text.strip()
         if b.y < 0.04 or b.y_bottom > 0.965:
             continue
-        if b.y < 0.13 and _is_toc_running_header(t):
+        if (b.y < 0.18 or b.y_bottom > 0.82) and _is_toc_running_header(t):
             continue
-        if b.y < 0.30 and _TOC_HEADER_RE.match(t):
+        if is_toc_header(t):
             continue
         kept.append(b)
     return kept
@@ -173,13 +254,7 @@ def _group_horizontal_rows(col_boxes: Sequence[LineBox]) -> list[list[LineBox]]:
 
 
 def _ends_with_page_token(text: str) -> bool:
-    t = _DOT_LEADER_RE.sub(" ", text).strip()
-    if re.search(r"\d+\.\d+$", t):
-        return False
-    if re.search(r"(?:^|[\s.．·•・…⋯_＿—–\-])\d{1,4}$", t):
-        return True
-    m = re.search(r"(?:^|[\s.．·•・…⋯_＿—–\-])([ivxlcdm]{1,8})$", t, re.IGNORECASE)
-    return bool(m and parse_roman(m.group(1)) is not None)
+    return extract_loose_page_token(text) is not None
 
 
 def _split_columns(boxes: Sequence[LineBox]) -> list[tuple[list[LineBox], float, float]]:
@@ -342,15 +417,13 @@ def _clean_title(title: str, *, preserve_word_hyphen: bool = False) -> str:
 def _extract_trailing_page(
     vline: _VisualLine,
 ) -> tuple[str, int | None, bool, bool, str]:
-    """Extract (title, book_page, is_absolute, is_roman, roman_label) from a VisualLine."""
+    """Extract (title, book_page, is_absolute, is_roman, roman_label) via one universal trailing-token rule."""
     raw = vline.text.strip()
     col_width = max(0.15, vline.col_x_max - vline.col_x_min)
     rel_right = (vline.x_right - vline.col_x_min) / col_width
     has_leader = bool(_DOT_LEADER_RE.search(raw))
     detached_gap = vline.last_gap >= 0.035 * col_width
-    near_right_margin = rel_right >= 0.74
-    has_multi_space_num = bool(re.search(r"\s{2,}\d{1,4}\s*$", raw))
-    has_multi_space_rom = bool(re.search(r"\s{2,}[ivxlcdm]{1,8}\s*$", raw, re.IGNORECASE))
+    near_right_margin = rel_right >= 0.72
 
     # Collapse dot leaders before matching trailing page token
     normalized = _DOT_LEADER_RE.sub("  ", raw).strip()
@@ -360,70 +433,80 @@ def _extract_trailing_page(
     if m_abs:
         abs_page = int(m_abs.group(2))
         if abs_page >= 1:
-            title = _clean_title(m_abs.group(1))
-            return title, abs_page, True, False, ""
+            return _clean_title(m_abs.group(1)), abs_page, True, False, ""
         return _clean_title(raw), None, False, False, ""
 
-    # 2. Trailing Arabic page number (flush-right, dot-leader, detached box gap, or ragged-right >=2 spaces)
-    has_explicit_sep = has_leader or detached_gap or has_multi_space_num
-    is_standalone_id = (
-        not has_explicit_sep
-        and (
-            bool(_STANDALONE_DOTTED_ID_RE.fullmatch(normalized))
-            or bool(_STANDALONE_STRUCTURAL_ID_RE.fullmatch(normalized))
-        )
-    )
-    m_num = (
-        None
-        if is_standalone_id
-        else re.match(r"^(.*?)(?:[\s.．·•・…⋯_＿—–\-]+|(?<=[\u4e00-\u9fff]))(\d{1,4})\s*$", normalized)
-    )
-    if m_num:
-        cand_title = _clean_title(m_num.group(1))
-        page_num = int(m_num.group(2))
-        if page_num >= 1 and (has_explicit_sep or near_right_margin):
-            # Guard against standalone years like "2020" when there is no leader/gap
-            if not (1900 <= page_num <= 2099 and not has_explicit_sep):
-                return cand_title, page_num, False, False, ""
+    # 2. Universal trailing page token (bare or wrapped in any outer punctuation like (66), [66], -66-, (iv))
+    has_multi_space = bool(re.search(r"\s{2,}\S+\s*$", normalized))
+    has_explicit_sep = has_leader or detached_gap or has_multi_space
+    if not has_explicit_sep and (
+        bool(_STANDALONE_DOTTED_ID_RE.fullmatch(normalized))
+        or bool(_STANDALONE_STRUCTURAL_ID_RE.fullmatch(normalized))
+    ):
+        return _clean_title(raw), None, False, False, ""
 
-    # 3. Trailing Roman numeral page (e.g. "Preface .... iv" or "Acknowledgments   lxxviii")
-    m_rom = re.match(r"^(.*?)\s+([ivxlcdm]{1,8})\s*$", normalized, re.IGNORECASE)
-    if m_rom and (has_leader or detached_gap or rel_right >= 0.78 or has_multi_space_rom):
-        cand_title = _clean_title(m_rom.group(1))
-        rom_tok = m_rom.group(2)
-        rom_val = parse_roman(rom_tok)
-        if rom_val is not None and cand_title and not _TOC_HEADER_RE.match(cand_title):
-            # Avoid matching uppercase "Part II" unless separated by dot leader, wide gap, or >=2 spaces
-            if rom_tok.islower() or has_leader or detached_gap or has_multi_space_rom:
-                return cand_title, rom_val, False, True, rom_tok.lower()
+    # Split trailing whitespace-separated token (handling decorative wrappers with optional inner spaces like "( 66 )" or "- 66 -")
+    # Also allow standalone page-number continuation lines like "•361" or "361" where title is empty (merged with pending).
+    m_tail = re.match(
+        r"^(.*?)(?:^|[\s.．·•・…⋯_＿—–\-]+|(?<=[\u4e00-\u9fff]))"
+        r"([(\（\[【{<《「『〈\-—–]*\s*(?:\d{1,4}|[ivxlcdm]{1,8})\s*[)\）\]】}>》」』〉\-—–]*)\s*$",
+        normalized,
+        re.IGNORECASE,
+    )
+    if m_tail:
+        head_raw = m_tail.group(1)
+        tail_raw = m_tail.group(2)
+        core_tok = tail_raw.strip(_OUTER_DECOR_CHARS + " ")
+        cand_title = _clean_title(head_raw)
+        if core_tok.isascii() and core_tok.isdigit():
+            page_num = int(core_tok)
+            if page_num >= 1 and (has_explicit_sep or near_right_margin):
+                if not (1900 <= page_num <= 2099 and not has_explicit_sep):
+                    return cand_title, page_num, False, False, ""
+        else:
+            rom_val = parse_roman(core_tok)
+            if (
+                rom_val is not None
+                and cand_title
+                and not is_toc_header(cand_title)
+                and (has_explicit_sep or rel_right >= 0.76)
+                and (core_tok.islower() or has_explicit_sep)
+            ):
+                return cand_title, rom_val, False, True, core_tok.lower()
 
     return _clean_title(raw), None, False, False, ""
 
 
-def build_compact_toc_lines(pages_boxes: dict[int, list[LineBox]]) -> list[str]:
-    """Assemble reading-order visual lines with quantized indentation for token-frugal LLM fallback."""
-    out: list[str] = []
+def _iter_toc_columns(
+    pages_boxes: dict[int, list[LineBox]],
+) -> list[tuple[int, list[_VisualLine], float, float]]:
+    """Yield (page_num, visual_lines, col_x_min, col_width) in reading order across sorted pages/columns."""
+    out: list[tuple[int, list[_VisualLine], float, float]] = []
     for page_num in sorted(pages_boxes.keys()):
         filtered = _filter_page_noise(pages_boxes[page_num])
-        columns = _split_columns(filtered)
-        for col_idx, (col_boxes, col_x_min, col_x_max) in enumerate(columns):
+        for col_idx, (col_boxes, col_x_min, col_x_max) in enumerate(_split_columns(filtered)):
             vlines = _assemble_visual_lines(
                 col_boxes,
                 col_x_min=col_x_min,
                 col_x_max=col_x_max,
                 col_idx=col_idx,
             )
-            col_width = max(0.15, col_x_max - col_x_min)
-            for vl in vlines:
-                cleaned = _DOT_LEADER_RE.sub("  ", vl.text).strip()
-                cleaned = re.sub(r"\s{3,}", "  ", cleaned)
-                if not cleaned:
-                    continue
-                if vl.y_top < 0.13 and _TOC_HEADER_RE.match(cleaned):
-                    continue
-                rel_x = max(0.0, (vl.x_left - col_x_min) / col_width)
-                indent_bucket = min(4, int(rel_x / 0.055))
-                out.append(f"{indent_bucket}|{cleaned}")
+            out.append((page_num, vlines, col_x_min, max(0.15, col_x_max - col_x_min)))
+    return out
+
+
+def build_compact_toc_lines(pages_boxes: dict[int, list[LineBox]]) -> list[str]:
+    """Assemble reading-order visual lines with quantized indentation for token-frugal LLM fallback."""
+    out: list[str] = []
+    for _, vlines, col_x_min, col_width in _iter_toc_columns(pages_boxes):
+        for vl in vlines:
+            cleaned = _DOT_LEADER_RE.sub("  ", vl.text).strip()
+            cleaned = re.sub(r"\s{3,}", "  ", cleaned)
+            if not cleaned or is_toc_header(cleaned):
+                continue
+            rel_x = max(0.0, (vl.x_left - col_x_min) / col_width)
+            indent_bucket = min(4, int(rel_x / 0.055))
+            out.append(f"{indent_bucket}|{cleaned}")
     return out
 
 
@@ -451,7 +534,10 @@ def _starts_new_heading(text: str) -> bool:
     t = text.strip()
     if not t or _YEAR_RANGE_RE.match(t):
         return False
-    return bool(_NEW_HEADING_PREFIX_RE.match(t))
+    if _NEW_HEADING_PREFIX_RE.match(t):
+        return True
+    canon = canonicalize_for_match(t)
+    return bool(re.match(r"^(?:part|volume|book|chapter|section|appendix|unit)\d+", canon))
 
 
 def _is_continuation(prev: _VisualLine, first: _VisualLine, cur: _VisualLine, cur_title: str) -> bool:
@@ -501,12 +587,13 @@ def detect_prefix_level(title: str, *, has_parts: bool = False) -> int | None:
     if re.match(r"^[（(]\d+[）)]|^\d+[）)]", t):
         return 5 if has_parts else 4
 
-    # English structural keywords
-    if re.match(r"^(?:Part|Volume|Book)\b", t, re.IGNORECASE):
+    # English structural keywords (also handle glued/spaced forms via spaceless canonical prefix)
+    canon = canonicalize_for_match(t)
+    if re.match(r"^(?:Part|Volume|Book)\b", t, re.IGNORECASE) or re.match(r"^(?:part|volume|book)\d+", canon):
         return 1
-    if re.match(r"^(?:Chapter|Appendix)\b", t, re.IGNORECASE):
+    if re.match(r"^(?:Chapter|Appendix)\b", t, re.IGNORECASE) or re.match(r"^(?:chapter|appendix)\d+", canon):
         return 2 if has_parts else 1
-    if re.match(r"^(?:Section|Unit)\b", t, re.IGNORECASE):
+    if re.match(r"^(?:Section|Unit)\b", t, re.IGNORECASE) or re.match(r"^(?:section|unit)\d+", canon):
         return 3 if has_parts else 2
     if re.match(
         r"^(?:Preface|Foreword|Bibliography|References|Index|Glossary|Acknowledgments?)\b",
@@ -644,111 +731,95 @@ def parse_toc_boxes(pages_boxes: dict[int, list[LineBox]]) -> list[TocNode]:
             if len(orphan_headings) > 4:
                 del orphan_headings[:-4]
 
-    for page_num in sorted(pages_boxes.keys()):
-        filtered = _filter_page_noise(pages_boxes[page_num])
-        columns = _split_columns(filtered)
+    for page_num, vlines, col_x_min, col_width in _iter_toc_columns(pages_boxes):
+        pending: list[_VisualLine] = []
 
-        for col_idx, (col_boxes, col_x_min, col_x_max) in enumerate(columns):
-            vlines = _assemble_visual_lines(
-                col_boxes,
-                col_x_min=col_x_min,
-                col_x_max=col_x_max,
-                col_idx=col_idx,
-            )
-            col_width = max(0.15, col_x_max - col_x_min)
-            pending: list[_VisualLine] = []
+        for vl in vlines:
+            title, book_page, is_abs, is_roman, roman_label = _extract_trailing_page(vl)
+            if not title and book_page is None:
+                continue
 
-            for vl in vlines:
-                title, book_page, is_abs, is_roman, roman_label = _extract_trailing_page(vl)
-                if not title and book_page is None:
-                    continue
+            # Skip TOC header lines anywhere on the page
+            if is_toc_header(title):
+                continue
 
-                # Skip running TOC header lines that survived individual box filtering
-                if vl.y_top < 0.13 and _TOC_HEADER_RE.match(title):
-                    continue
-
-                if book_page is None:
-                    if pending and len(pending) < 3 and _is_continuation(pending[-1], pending[0], vl, title):
-                        pending.append(vl)
-                    else:
-                        _stash_pending_if_numbered(pending, col_x_min, col_width)
-                        pending = [vl]
-                    continue
-
-                # Line has a page number
-                if pending and _is_continuation(pending[-1], pending[0], vl, title):
-                    merged_title = _join_wrapped_text([p.text for p in pending] + [title])
-                    start_x = pending[0].x_left
-                    pending = []
+            if book_page is None:
+                if pending and len(pending) < 3 and _is_continuation(pending[-1], pending[0], vl, title):
+                    pending.append(vl)
                 else:
                     _stash_pending_if_numbered(pending, col_x_min, col_width)
-                    merged_title = title
-                    start_x = vl.x_left
-                    pending = []
+                    pending = [vl]
+                continue
 
-                if not merged_title:
-                    continue
+            # Line has a page number
+            if pending and _is_continuation(pending[-1], pending[0], vl, title):
+                merged_title = _join_wrapped_text([p.text for p in pending] + [title])
+                start_x = pending[0].x_left
+            else:
+                _stash_pending_if_numbered(pending, col_x_min, col_width)
+                merged_title = title
+                start_x = vl.x_left
+            pending = []
 
-                # Recover preceding numbered headings whose right-margin page digit (commonly thin '1')
-                # was missed by OCR (e.g. "第1章 ...", "1.1 引言" before "1.2 ... 3", or "1 Intro" before "1.1 ... 1").
-                if orphan_headings and not is_roman and not is_abs and book_page is not None:
-                    cur_key = _extract_section_chain_key(merged_title)
-                    if cur_key is not None:
-                        prev_bp = next(
-                            (
-                                e.book_page
-                                for e in reversed(raw_entries)
-                                if not e.is_roman and not e.is_absolute and e.book_page
-                            ),
-                            0,
-                        )
-                        prev_key: tuple[int, ...] | None = None
-                        for e in reversed(raw_entries):
-                            pk = _extract_section_chain_key(e.title)
-                            if pk is not None:
-                                prev_key = pk
-                                break
-                        for o_title, o_key, o_rx, o_pg in orphan_headings:
-                            if o_key[0] != cur_key[0] or o_key >= cur_key:
-                                continue
-                            if prev_key is not None and o_key <= prev_key:
-                                continue
-                            if prev_bp == 0 and o_key[0] == 1:
-                                inferred_bp = 1 if book_page >= 1 else book_page
-                            else:
-                                inferred_bp = (
-                                    book_page
-                                    if book_page <= prev_bp + 1
-                                    else max(prev_bp + 1, book_page - 1)
-                                )
-                            raw_entries.append(
-                                _RawEntry(
-                                    title=o_title,
-                                    book_page=inferred_bp,
-                                    is_absolute=False,
-                                    is_roman=False,
-                                    roman_label="",
-                                    rel_x=o_rx,
-                                    source_page=o_pg,
-                                )
-                            )
-                            prev_key = o_key
-                    orphan_headings.clear()
+            if not merged_title:
+                continue
 
-                rel_x = max(0.0, (start_x - col_x_min) / col_width)
-                raw_entries.append(
-                    _RawEntry(
-                        title=merged_title,
-                        book_page=book_page,
-                        is_absolute=is_abs,
-                        is_roman=is_roman,
-                        roman_label=roman_label,
-                        rel_x=rel_x,
-                        source_page=page_num,
+            # Recover preceding numbered headings whose right-margin page digit (commonly thin '1')
+            # was missed by OCR (e.g. "第1章 ...", "1.1 引言" before "1.2 ... 3", or "1 Intro" before "1.1 ... 1").
+            if orphan_headings and not is_roman and not is_abs:
+                cur_key = _extract_section_chain_key(merged_title)
+                if cur_key is not None:
+                    prev_bp = next(
+                        (
+                            e.book_page
+                            for e in reversed(raw_entries)
+                            if not e.is_roman and not e.is_absolute and e.book_page
+                        ),
+                        0,
                     )
-                )
+                    prev_key: tuple[int, ...] | None = None
+                    for e in reversed(raw_entries):
+                        pk = _extract_section_chain_key(e.title)
+                        if pk is not None:
+                            prev_key = pk
+                            break
+                    for o_title, o_key, o_rx, o_pg in orphan_headings:
+                        if o_key[0] != cur_key[0] or o_key >= cur_key:
+                            continue
+                        if prev_key is not None and o_key <= prev_key:
+                            continue
+                        if prev_bp == 0 and o_key[0] == 1:
+                            inferred_bp = 1 if book_page >= 1 else book_page
+                        else:
+                            inferred_bp = book_page if book_page <= prev_bp + 1 else book_page - 1
+                        raw_entries.append(
+                            _RawEntry(
+                                title=o_title,
+                                book_page=inferred_bp,
+                                is_absolute=False,
+                                is_roman=False,
+                                roman_label="",
+                                rel_x=o_rx,
+                                source_page=o_pg,
+                            )
+                        )
+                        prev_key = o_key
+                orphan_headings.clear()
 
-            _stash_pending_if_numbered(pending, col_x_min, col_width)
+            rel_x = max(0.0, (start_x - col_x_min) / col_width)
+            raw_entries.append(
+                _RawEntry(
+                    title=merged_title,
+                    book_page=book_page,
+                    is_absolute=is_abs,
+                    is_roman=is_roman,
+                    roman_label=roman_label,
+                    rel_x=rel_x,
+                    source_page=page_num,
+                )
+            )
+
+        _stash_pending_if_numbered(pending, col_x_min, col_width)
 
     if not raw_entries:
         return []
@@ -912,28 +983,24 @@ def parse_toc_text(toc_text: str) -> list[TocNode]:
     nodes: list[TocNode] = []
     for indent, text in raw_lines:
         normalized = _DOT_LEADER_RE.sub(" ", text).strip()
-        m_abs = re.match(r"^(.*?)\s+@(\d{1,5})\s*$", normalized)
-        m_num = re.match(r"^(.*?)\s+(\d{1,5})\s*$", normalized)
-        m_rom = re.match(r"^(.*?)\s+([ivxlcdm]{1,8})\s*$", normalized, re.IGNORECASE)
-
-        if m_abs:
-            title = _clean_title(m_abs.group(1))
-            page_val = int(m_abs.group(2))
-            if page_val < 1:
+        m_num = re.match(r"^(.*?)\s+(@?)(\d{1,5})\s*$", normalized)
+        if m_num:
+            raw_title = m_num.group(1)
+            is_abs = bool(m_num.group(2))
+            page_val: int | None = int(m_num.group(3))
+            if is_abs and page_val < 1:
                 continue
-            is_abs, is_roman, roman_label = True, False, ""
-        elif m_num:
-            title = _clean_title(m_num.group(1))
-            page_val = int(m_num.group(2))
-            is_abs, is_roman, roman_label = False, False, ""
-        elif m_rom and parse_roman(m_rom.group(2)) is not None:
-            title = _clean_title(m_rom.group(1))
-            roman_label = m_rom.group(2).lower()
-            page_val = parse_roman(roman_label)
-            is_abs, is_roman = False, True
+            is_roman, roman_label = False, ""
         else:
-            raise ValueError(f"Invalid TOC line (missing page number): {text!r}")
+            m_rom = re.match(r"^(.*?)\s+([ivxlcdm]{1,8})\s*$", normalized, re.IGNORECASE)
+            rom_val = parse_roman(m_rom.group(2)) if m_rom else None
+            if not m_rom or rom_val is None:
+                raise ValueError(f"Invalid TOC line (missing page number): {text!r}")
+            raw_title = m_rom.group(1)
+            page_val = rom_val
+            is_abs, is_roman, roman_label = False, True, m_rom.group(2).lower()
 
+        title = _clean_title(raw_title)
         if not title:
             raise ValueError(f"Invalid TOC line (empty title): {text!r}")
 

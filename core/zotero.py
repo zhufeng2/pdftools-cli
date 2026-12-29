@@ -1,6 +1,7 @@
 """Zero-dependency, read-only Zotero library resolver & PDF TOC scanner (stdlib sqlite3 only)."""
 from __future__ import annotations
 
+import contextlib
 import os
 import sqlite3
 from pathlib import Path
@@ -81,53 +82,48 @@ def list_zotero_pdfs(
     need_pdf_open = inspect_pdfs or missing_toc_only or (min_pages is not None)
     results: list[dict[str, Any]] = []
 
-    conn = sqlite3.connect(db_uri, uri=True)
-    try:
-        rows = conn.execute(sql).fetchall()
-    finally:
-        conn.close()
-
-    for attach_key, parent_key, raw_path, title in rows:
-        pdf_path = _resolve_attachment_path(zdir, str(attach_key), raw_path)
-        if pdf_path is None:
-            continue
-
-        title_str = str(title or "").strip() or pdf_path.stem
-        if q_low:
-            haystack = f"{attach_key} {parent_key or ''} {title_str} {pdf_path.name}".lower()
-            if q_low not in haystack:
+    with contextlib.closing(sqlite3.connect(db_uri, uri=True)) as conn:
+        for attach_key, parent_key, raw_path, title in conn.execute(sql):
+            pdf_path = _resolve_attachment_path(zdir, str(attach_key), raw_path)
+            if pdf_path is None:
                 continue
 
-        item: dict[str, Any] = {
-            "key": str(attach_key),
-            "parent_key": str(parent_key) if parent_key else None,
-            "title": title_str,
-            "pdf_path": str(pdf_path),
-        }
+            title_str = str(title or "").strip() or pdf_path.stem
+            if q_low:
+                haystack = f"{attach_key} {parent_key or ''} {title_str} {pdf_path.name}".lower()
+                if q_low not in haystack:
+                    continue
 
-        if need_pdf_open:
-            try:
-                with pymupdf.open(str(pdf_path)) as doc:
-                    total_pages = len(doc)
-                    toc = doc.get_toc()
-                    levels = sorted({int(e[0]) for e in toc}) if toc else []
-            except Exception:
-                continue
+            item: dict[str, Any] = {
+                "key": str(attach_key),
+                "parent_key": str(parent_key) if parent_key else None,
+                "title": title_str,
+                "pdf_path": str(pdf_path),
+            }
 
-            if min_pages is not None and total_pages < min_pages:
-                continue
-            has_usable_toc = len(toc) >= 3 and (len(levels) >= 2 or total_pages < 40)
-            if missing_toc_only and has_usable_toc:
-                continue
+            if need_pdf_open:
+                try:
+                    with pymupdf.open(str(pdf_path)) as doc:
+                        total_pages = len(doc)
+                        if min_pages is not None and total_pages < min_pages:
+                            continue
+                        toc = doc.get_toc()
+                except Exception:
+                    continue
 
-            item["total_pages"] = total_pages
-            item["bookmark_count"] = len(toc)
-            item["levels"] = levels
-            item["needs_toc"] = not has_usable_toc
+                levels = sorted({int(e[0]) for e in toc})
+                has_usable_toc = len(toc) >= 3 and (len(levels) >= 2 or total_pages < 40)
+                if missing_toc_only and has_usable_toc:
+                    continue
 
-        results.append(item)
-        if limit > 0 and len(results) >= limit:
-            break
+                item["total_pages"] = total_pages
+                item["bookmark_count"] = len(toc)
+                item["levels"] = levels
+                item["needs_toc"] = not has_usable_toc
+
+            results.append(item)
+            if limit > 0 and len(results) >= limit:
+                break
 
     return results
 
