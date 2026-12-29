@@ -36,7 +36,7 @@ extern thread_local int g_rapidocr_crnn_threads;
 
 namespace {
 
-const char *kVersion = "RapidOcrNcnn-json 1.3.0-mtpipe";
+const char *kVersion = "RapidOcrNcnn-json 1.3.1-mtpipe";
 
 struct CrnnThreadGuard {
     int prev;
@@ -68,7 +68,7 @@ void printUsage(FILE *out, const char *argv0) {
     fprintf(out, "  -4, --keys <file>             Keys file name (default: paddleocr_keys.txt)\n");
     fprintf(out, "  -i, --image, --image_path <p> Single-shot image path (omit for stdin JSON pipe)\n");
     fprintf(out, "  -t, --numThread <n>           CPU thread count (default: 4)\n");
-    fprintf(out, "  -c, --concurrency <n>         In-process GPU/CRNN concurrency 1..8 (default: auto)\n");
+    fprintf(out, "  -c, --concurrency <n>         In-process GPU/CRNN concurrency 1..16 (default: auto)\n");
     fprintf(out, "  -p, --padding <n>             White border padding px (default: 50)\n");
     fprintf(out, "  -s, --maxSideLen <n>          Max side length for resize (default: 1024)\n");
     fprintf(out, "  -b, --boxScoreThresh <f>      Box score threshold (default: 0.5)\n");
@@ -328,6 +328,57 @@ bool extractJsonString(const std::string &json, const std::string &key, std::str
                     return readJsonStringAt(json, cur, out);
                 }
                 return false;
+            }
+        } else {
+            ++pos;
+        }
+    }
+    return false;
+}
+
+bool extractJsonInt(const std::string &json, const std::string &key, int &out) {
+    if (json.empty() || json.front() != '{') return false;
+    const size_t n = json.size();
+    size_t pos = 0;
+    int braceDepth = 0;
+    while (pos < n) {
+        char c = json[pos];
+        if (c == '{') {
+            ++braceDepth;
+            ++pos;
+        } else if (c == '}') {
+            --braceDepth;
+            ++pos;
+        } else if (c == '"') {
+            if (braceDepth == 1) {
+                std::string tok;
+                if (!readJsonStringAt(json, pos, tok)) return false;
+                size_t cur = pos;
+                while (cur < n && std::isspace(static_cast<unsigned char>(json[cur]))) {
+                    ++cur;
+                }
+                if (cur < n && json[cur] == ':' && tok == key) {
+                    ++cur;
+                    while (cur < n && std::isspace(static_cast<unsigned char>(json[cur]))) {
+                        ++cur;
+                    }
+                    bool neg = false;
+                    if (cur < n && json[cur] == '-') {
+                        neg = true;
+                        ++cur;
+                    }
+                    size_t start = cur;
+                    long long val = 0;
+                    while (cur < n && std::isdigit(static_cast<unsigned char>(json[cur]))) {
+                        val = val * 10 + (json[cur] - '0');
+                        ++cur;
+                    }
+                    if (cur == start) return false;
+                    out = static_cast<int>(neg ? -val : val);
+                    return true;
+                }
+            } else {
+                skipQuotedLiteral(json, pos);
             }
         } else {
             ++pos;
@@ -675,7 +726,7 @@ int main(int argc, char **argv) {
 #endif
 
     int concurrency = (reqConcurrency >= 1) ? reqConcurrency : ((effectiveGpu >= 0) ? 4 : 1);
-    concurrency = (std::max)(1, (std::min)(8, concurrency));
+    concurrency = (std::max)(1, (std::min)(16, concurrency));
 
     OcrLite ocrLite;
     ocrLite.setNumThread(numThread);
@@ -689,7 +740,7 @@ int main(int argc, char **argv) {
     // Warm up base64 lookup table before spawning worker threads
     (void)decodeBase64("");
 
-    printf("RapidOcrNcnn-json ready (gpu=%d, gpu_count=%d, threads=%d, concurrency=%d, batch=1)\n",
+    printf("RapidOcrNcnn-json ready (gpu=%d, gpu_count=%d, threads=%d, concurrency=%d, batch=1, dyn_conc=1)\n",
            effectiveGpu, gpuCount, numThread, concurrency);
     printf("OCR init completed.\n");
     fflush(stdout);
@@ -715,14 +766,20 @@ int main(int argc, char **argv) {
         if (trimmed.empty()) continue;
         if (trimmed == "exit" || trimmed == "quit") break;
 
+        int reqC = 0;
+        int effConc = concurrency;
+        if (extractJsonInt(trimmed, "concurrency", reqC) && reqC >= 1) {
+            effConc = (std::max)(1, (std::min)(concurrency, reqC));
+        }
+
         if (extractBatchItems(trimmed, batchItems)) {
             if (batchItems.empty()) {
                 writeLine("{\"code\":100,\"batch\":[]}");
                 continue;
             }
             const int n = static_cast<int>(batchItems.size());
-            const int outerThreads = (std::min)(n, concurrency);
-            const int innerCrnnThreads = (std::max)(1, concurrency / outerThreads);
+            const int outerThreads = (std::min)(n, effConc);
+            const int innerCrnnThreads = (std::max)(1, effConc / outerThreads);
             std::vector<std::string> results(n);
 
             if (outerThreads <= 1) {
@@ -757,7 +814,7 @@ int main(int argc, char **argv) {
             continue;
         }
 
-        writeLine(processOneRequest(ocrLite, trimmed, concurrency, params));
+        writeLine(processOneRequest(ocrLite, trimmed, effConc, params));
     }
 
     return 0;

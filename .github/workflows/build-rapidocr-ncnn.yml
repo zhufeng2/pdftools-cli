@@ -232,6 +232,7 @@ jobs:
               if "OCR init completed." in line:
                   break
           assert any("batch=1" in ln for ln in init_lines), f"Missing batch=1 ready flag: {init_lines}"
+          assert any("dyn_conc=1" in ln for ln in init_lines), f"Missing dyn_conc=1 ready flag: {init_lines}"
 
           def ask(payload):
               proc.stdin.write(json.dumps(payload, separators=(",", ":")) + "\n")
@@ -242,8 +243,8 @@ jobs:
 
           res_path = ask({"image_path": str(sample)})
           b64 = base64.b64encode(sample.read_bytes()).decode("ascii")
-          res_b64 = ask({"image_base64": b64})
-          res_batch = ask({"batch": [{"image_base64": b64} for _ in range(4)]})
+          res_b64 = ask({"concurrency": 2, "image_base64": b64})
+          res_batch = ask({"concurrency": 4, "batch": [{"image_base64": b64} for _ in range(4)]})
           proc.stdin.close()
           rc = proc.wait(timeout=15)
           stderr_out = proc.stderr.read() if proc.stderr else ""

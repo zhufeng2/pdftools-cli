@@ -26,19 +26,20 @@ RoiTuple = tuple[float, float, float, float]
 
 @dataclass(frozen=True, slots=True)
 class RapidOcrTier:
-    """Hardware-scaled concurrency profile for RapidOCR-json worker pool."""
+    """Hardware-scaled concurrency profile for RapidOCR-json / RapidOcrNcnn-json."""
 
     name: str
     workers: int
     threads_per_worker: int
     probe_batch_size: int
+    gpu_concurrency: int = 4
 
 
 RAPIDOCR_TIERS: dict[str, RapidOcrTier] = {
-    "eco": RapidOcrTier(name="eco", workers=2, threads_per_worker=2, probe_batch_size=4),
-    "balanced": RapidOcrTier(name="balanced", workers=4, threads_per_worker=2, probe_batch_size=4),
-    "performance": RapidOcrTier(name="performance", workers=4, threads_per_worker=4, probe_batch_size=4),
-    "turbo": RapidOcrTier(name="turbo", workers=8, threads_per_worker=3, probe_batch_size=6),
+    "eco": RapidOcrTier(name="eco", workers=2, threads_per_worker=2, probe_batch_size=4, gpu_concurrency=2),
+    "balanced": RapidOcrTier(name="balanced", workers=4, threads_per_worker=2, probe_batch_size=4, gpu_concurrency=4),
+    "performance": RapidOcrTier(name="performance", workers=4, threads_per_worker=4, probe_batch_size=4, gpu_concurrency=8),
+    "turbo": RapidOcrTier(name="turbo", workers=8, threads_per_worker=3, probe_batch_size=6, gpu_concurrency=8),
 }
 
 
@@ -117,6 +118,7 @@ def select_rapidocr_tier(
         workers=safe_workers,
         threads_per_worker=max(1, min(4, eff_cpus // safe_workers)),
         probe_batch_size=base.probe_batch_size,
+        gpu_concurrency=base.gpu_concurrency,
     )
 
 DEFAULT_CACHE_DIR = Path.home() / ".cache" / "pdftools-cli" / "rapidocr-json"
@@ -134,12 +136,36 @@ _GPU_INIT_RE = re.compile(r"\bgpu=(-?\d+)\b")
 _CONC_INIT_RE = re.compile(r"\bconcurrency=(\d+)\b")
 
 
-def _resolve_gpu_concurrency() -> int:
-    """Resolve in-process GPU/CRNN concurrency (1..8) from PDFTOOLS_OCR_GPU_CONCURRENCY."""
-    raw = os.environ.get("PDFTOOLS_OCR_GPU_CONCURRENCY", "4").strip()
+def _resolve_gpu_concurrency(tier: RapidOcrTier | None = None) -> int:
+    """Resolve max in-process GPU/CRNN concurrency (1..16) from env override or hardware tier."""
+    raw = os.environ.get("PDFTOOLS_OCR_GPU_CONCURRENCY", "").strip()
     if raw.isdigit():
-        return max(1, min(8, int(raw)))
+        return max(1, min(16, int(raw)))
+    if tier is not None:
+        return max(1, min(16, int(tier.gpu_concurrency)))
     return 4
+
+
+def select_gpu_concurrency_for_pages(
+    item_count: int,
+    *,
+    max_concurrency: int,
+    fast: bool = False,
+) -> int:
+    """Choose optimal GPU concurrency for a request batch based on actual page/ROI count."""
+    cap = max(1, int(max_concurrency))
+    n = max(0, int(item_count))
+    if n <= 0:
+        return 1
+    if n == 1:
+        target = 2 if fast else 4
+    elif n == 2:
+        target = 4 if fast else 8
+    elif n == 3:
+        target = 4 if fast else 6
+    else:
+        target = 8
+    return max(1, min(cap, target))
 
 
 def _detect_engine_kind(exe_path: Path) -> str:
@@ -333,10 +359,11 @@ class _RapidJsonWorker:
         self.gpu_active: bool = False
         self.gpu_index: int = -1
         self.supports_batch: bool = False
+        self.supports_dyn_concurrency: bool = False
         self.concurrency: int = 1
         self._start()
 
-    def _launch_once(self, cmd: list[str]) -> tuple[subprocess.Popen[str], int, bool, int]:
+    def _launch_once(self, cmd: list[str]) -> tuple[subprocess.Popen[str], int, bool, int, bool]:
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
         proc = subprocess.Popen(
             cmd,
@@ -352,6 +379,7 @@ class _RapidJsonWorker:
         init_lines: list[str] = []
         gpu_idx = -1
         supports_batch = False
+        supports_dyn_conc = False
         concurrency = 1
         while True:
             line = proc.stdout.readline()
@@ -371,9 +399,11 @@ class _RapidJsonWorker:
                 concurrency = max(1, int(cm.group(1)))
             if "batch=1" in stripped:
                 supports_batch = True
+            if "dyn_conc=1" in stripped:
+                supports_dyn_conc = True
             if "OCR init completed." in line:
                 break
-        return proc, gpu_idx, supports_batch, concurrency
+        return proc, gpu_idx, supports_batch, concurrency, supports_dyn_conc
 
     def _start(self) -> None:
         try:
@@ -387,20 +417,27 @@ class _RapidJsonWorker:
             self._cmd = fb_cmd
         if len(launched) == 2:
             proc, gpu_idx = launched  # type: ignore[misc]
-            supports_batch, concurrency = False, 1
+            supports_batch, concurrency, supports_dyn_conc = False, 1, False
+        elif len(launched) == 4:
+            proc, gpu_idx, supports_batch, concurrency = launched  # type: ignore[misc]
+            supports_dyn_conc = False
         else:
-            proc, gpu_idx, supports_batch, concurrency = launched
+            proc, gpu_idx, supports_batch, concurrency, supports_dyn_conc = launched
         self._proc = proc
         self.gpu_index = gpu_idx
         self.gpu_active = gpu_idx >= 0
         self.supports_batch = supports_batch
+        self.supports_dyn_concurrency = supports_dyn_conc
         self.concurrency = concurrency
 
-    def recognize_base64(self, img_b64: str) -> list[dict[str, Any]]:
+    def recognize_base64(self, img_b64: str, *, concurrency: int | None = None) -> list[dict[str, Any]]:
         if self._proc is None or self._proc.poll() is not None:
             self._start()
         assert self._proc is not None and self._proc.stdin is not None and self._proc.stdout is not None
-        payload = json.dumps({"image_base64": img_b64}, separators=(",", ":")) + "\n"
+        req: dict[str, Any] = {"image_base64": img_b64}
+        if concurrency is not None and self.supports_dyn_concurrency:
+            req["concurrency"] = max(1, int(concurrency))
+        payload = json.dumps(req, separators=(",", ":")) + "\n"
         self._proc.stdin.write(payload)
         self._proc.stdin.flush()
         raw_line = self._proc.stdout.readline()
@@ -415,18 +452,23 @@ class _RapidJsonWorker:
             return []
         raise RuntimeError(f"RapidOCR-json error (code={code}): {obj.get('data')}")
 
-    def recognize_batch_base64(self, img_b64_list: Sequence[str]) -> list[list[dict[str, Any]]]:
+    def recognize_batch_base64(
+        self,
+        img_b64_list: Sequence[str],
+        *,
+        concurrency: int | None = None,
+    ) -> list[list[dict[str, Any]]]:
         if not img_b64_list:
             return []
         if len(img_b64_list) == 1:
-            return [self.recognize_base64(img_b64_list[0])]
+            return [self.recognize_base64(img_b64_list[0], concurrency=concurrency)]
         if self._proc is None or self._proc.poll() is not None:
             self._start()
         assert self._proc is not None and self._proc.stdin is not None and self._proc.stdout is not None
-        payload = (
-            json.dumps({"batch": [{"image_base64": b} for b in img_b64_list]}, separators=(",", ":"))
-            + "\n"
-        )
+        req: dict[str, Any] = {"batch": [{"image_base64": b} for b in img_b64_list]}
+        if concurrency is not None and self.supports_dyn_concurrency:
+            req["concurrency"] = max(1, int(concurrency))
+        payload = json.dumps(req, separators=(",", ":")) + "\n"
         self._proc.stdin.write(payload)
         self._proc.stdin.flush()
         raw_line = self._proc.stdout.readline()
@@ -537,7 +579,7 @@ class RapidOcrBackend:
             "engine": engine_kind,
             "mode": mode,
             "gpu_requested": req_gpu,
-            "gpu_concurrency": _resolve_gpu_concurrency() if (engine_kind == "ncnn" and req_gpu >= 0) else 1,
+            "gpu_concurrency": _resolve_gpu_concurrency(tier) if (engine_kind == "ncnn" and req_gpu >= 0) else 1,
             "exe_path": str(exe) if exe is not None else None,
             "tier": tier.name,
             "workers": 1 if (engine_kind == "ncnn" and req_gpu >= 0 and self._max_workers is None) else tier.workers,
@@ -565,7 +607,7 @@ class RapidOcrBackend:
         ]
         if _detect_engine_kind(exe) == "ncnn":
             cmd.append(f"--GPU={gpu_index}")
-            conc = _resolve_gpu_concurrency() if gpu_index >= 0 else 1
+            conc = _resolve_gpu_concurrency(self.active_tier) if gpu_index >= 0 else 1
             cmd.append(f"--concurrency={conc}")
         cmd.append("--ensureAscii=0")
         return cmd
@@ -662,10 +704,15 @@ class RapidOcrBackend:
         w: int,
         h: int,
         roi_bounds: RoiTuple,
+        *,
+        concurrency: int | None = None,
     ) -> tuple[int, list[LineBox]]:
         worker = self._worker_queue.get()
         try:
-            data = worker.recognize_base64(img_b64)
+            if concurrency is not None and getattr(worker, "supports_dyn_concurrency", False):
+                data = worker.recognize_base64(img_b64, concurrency=concurrency)
+            else:
+                data = worker.recognize_base64(img_b64)
         finally:
             self._worker_queue.put(worker)
         return page_num, _rapidjson_data_to_line_boxes(
@@ -764,14 +811,22 @@ class RapidOcrBackend:
         result: dict[int, list[LineBox]] = {p: [] for p in unique_pages}
         active_workers = max(1, len(self._workers))
 
+        eff_conc: int | None = None
+        if active_workers == 1 and getattr(self._workers[0], "supports_dyn_concurrency", False):
+            max_conc = max(1, int(getattr(self._workers[0], "concurrency", _resolve_gpu_concurrency(self.active_tier))))
+            eff_conc = select_gpu_concurrency_for_pages(len(work_items), max_concurrency=max_conc, fast=fast)
+
         if len(work_items) == 1:
             for item in work_items:
-                p, boxes = self._recognize_item(*item)
+                p, boxes = self._recognize_item(*item, concurrency=eff_conc)
                 result[p].extend(boxes)
         elif active_workers == 1 and getattr(self._workers[0], "supports_batch", False):
             worker = self._worker_queue.get()
             try:
-                batch_data = worker.recognize_batch_base64([item[1] for item in work_items])
+                if eff_conc is not None:
+                    batch_data = worker.recognize_batch_base64([item[1] for item in work_items], concurrency=eff_conc)
+                else:
+                    batch_data = worker.recognize_batch_base64([item[1] for item in work_items])
             finally:
                 self._worker_queue.put(worker)
             for (p, _b64, w, h, roi_bounds), data in zip(work_items, batch_data):

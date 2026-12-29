@@ -382,19 +382,19 @@ def test_rapidocr_hardware_tier_selection(monkeypatch: pytest.MonkeyPatch) -> No
 
     monkeypatch.delenv("PDFTOOLS_OCR_TIER", raising=False)
     eco_cpu = select_rapidocr_tier(cpus=4, avail_ram_gb=16.0)
-    assert eco_cpu.name == "eco" and eco_cpu.workers == 2 and eco_cpu.threads_per_worker == 2
+    assert eco_cpu.name == "eco" and eco_cpu.workers == 2 and eco_cpu.threads_per_worker == 2 and eco_cpu.gpu_concurrency == 2
 
     eco_ram = select_rapidocr_tier(cpus=16, avail_ram_gb=1.5)
-    assert eco_ram.name == "eco" and eco_ram.workers == 1
+    assert eco_ram.name == "eco" and eco_ram.workers == 1 and eco_ram.gpu_concurrency == 2
 
     bal = select_rapidocr_tier(cpus=8, avail_ram_gb=8.0)
-    assert bal.name == "balanced" and bal.workers == 4 and bal.threads_per_worker == 2
+    assert bal.name == "balanced" and bal.workers == 4 and bal.threads_per_worker == 2 and bal.gpu_concurrency == 4
 
     perf = select_rapidocr_tier(cpus=16, avail_ram_gb=16.0)
-    assert perf.name == "performance" and perf.workers == 4 and perf.threads_per_worker == 4 and perf.probe_batch_size == 4
+    assert perf.name == "performance" and perf.workers == 4 and perf.threads_per_worker == 4 and perf.probe_batch_size == 4 and perf.gpu_concurrency == 8
 
     turbo = select_rapidocr_tier(cpus=32, avail_ram_gb=32.0)
-    assert turbo.name == "turbo" and turbo.workers == 8 and turbo.threads_per_worker == 3 and turbo.probe_batch_size == 6
+    assert turbo.name == "turbo" and turbo.workers == 8 and turbo.threads_per_worker == 3 and turbo.probe_batch_size == 6 and turbo.gpu_concurrency == 8
 
     monkeypatch.setenv("PDFTOOLS_OCR_TIER", "eco")
     assert select_rapidocr_tier(cpus=32, avail_ram_gb=64.0).name == "eco"
@@ -506,6 +506,21 @@ def test_rapidocr_ncnn_gpu_fallback_and_single_worker_cap(tmp_path: Path, monkey
     assert all("--GPU=-1" in c for c in cpu_cmds[1:])
 
 
+def test_select_gpu_concurrency_for_pages() -> None:
+    from core.backends.rapid_ocr import select_gpu_concurrency_for_pages
+
+    assert select_gpu_concurrency_for_pages(1, max_concurrency=8, fast=True) == 2
+    assert select_gpu_concurrency_for_pages(1, max_concurrency=8, fast=False) == 4
+    assert select_gpu_concurrency_for_pages(2, max_concurrency=8, fast=True) == 4
+    assert select_gpu_concurrency_for_pages(2, max_concurrency=8, fast=False) == 8
+    assert select_gpu_concurrency_for_pages(3, max_concurrency=8, fast=True) == 4
+    assert select_gpu_concurrency_for_pages(3, max_concurrency=8, fast=False) == 6
+    assert select_gpu_concurrency_for_pages(4, max_concurrency=8, fast=False) == 8
+    assert select_gpu_concurrency_for_pages(12, max_concurrency=8, fast=False) == 8
+    assert select_gpu_concurrency_for_pages(8, max_concurrency=4, fast=False) == 4
+    assert select_gpu_concurrency_for_pages(8, max_concurrency=2, fast=False) == 2
+
+
 def test_rapidocr_ncnn_batch_pipe_dispatch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     pdf_path = tmp_path / "batch_demo.pdf"
     doc = pymupdf.open()
@@ -515,13 +530,26 @@ def test_rapidocr_ncnn_batch_pipe_dispatch(tmp_path: Path, monkeypatch: pytest.M
     doc.save(str(pdf_path))
     doc.close()
 
-    batch_calls: list[int] = []
+    batch_calls: list[tuple[int, int | None]] = []
+    single_calls: list[int | None] = []
 
     class _FakeBatchWorker:
         supports_batch = True
+        supports_dyn_concurrency = True
+        concurrency = 8
 
-        def recognize_batch_base64(self, img_b64_list: list[str]) -> list[list[dict[str, Any]]]:
-            batch_calls.append(len(img_b64_list))
+        def recognize_base64(self, img_b64: str, *, concurrency: int | None = None) -> list[dict[str, Any]]:
+            del img_b64
+            single_calls.append(concurrency)
+            return [{"box": [[10, 10], [120, 10], [120, 30], [10, 30]], "text": "Single", "score": 0.99}]
+
+        def recognize_batch_base64(
+            self,
+            img_b64_list: list[str],
+            *,
+            concurrency: int | None = None,
+        ) -> list[list[dict[str, Any]]]:
+            batch_calls.append((len(img_b64_list), concurrency))
             return [
                 [{"box": [[10, 10], [120, 10], [120, 30], [10, 30]], "text": f"Hit {i}", "score": 0.99}]
                 for i in range(len(img_b64_list))
@@ -541,10 +569,15 @@ def test_rapidocr_ncnn_batch_pipe_dispatch(tmp_path: Path, monkeypatch: pytest.M
 
     monkeypatch.setattr(backend, "_ensure_workers", _fake_ensure)
     res = backend.ocr_pages(pdf_path, [1, 2], fast=True, rois=[(0.0, 0.0, 1.0, 0.3), (0.6, 0.3, 1.0, 1.0)])
-    assert batch_calls == [4]
+    assert batch_calls == [(4, 8)]
     assert [b.text for b in res[1]] == ["Hit 0", "Hit 1"]
     assert [b.text for b in res[2]] == ["Hit 2", "Hit 3"]
     assert res[1][0].y < 0.3 and res[1][1].x >= 0.6
+
+    # Single fast page requests concurrency=2; single accurate page requests concurrency=4
+    backend.ocr_pages(pdf_path, [1], fast=True)
+    backend.ocr_pages(pdf_path, [1], fast=False)
+    assert single_calls == [2, 4]
 
 
 def test_llm_refine_truncation_fails_fast_records_usage_and_qwen_auto_inferred(
