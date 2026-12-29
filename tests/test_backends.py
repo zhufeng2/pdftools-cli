@@ -13,17 +13,13 @@ from core.backends.apple_vision import AppleVisionOcrBackend
 from core.backends.base import LlmFallbackBackend, OcrBackend
 from core.backends.glm_llm import GlmLlmBackend, TokenBudgetExceededError
 from core.backends.registry import get_default_ocr_backend, list_ocr_capabilities
-from core.backends.windows_ocr import (
-    WindowsWinRtOcrBackend,
-    _clean_winrt_text,
-    _words_to_line_boxes,
-)
+from core.backends.rapid_ocr import RapidOcrBackend, _rapidjson_data_to_line_boxes
 from core.models import LineBox, TocNode
 
 
 def test_backends_satisfy_protocols() -> None:
     assert isinstance(AppleVisionOcrBackend(), OcrBackend)
-    assert isinstance(WindowsWinRtOcrBackend(), OcrBackend)
+    assert isinstance(RapidOcrBackend(), OcrBackend)
     assert isinstance(GlmLlmBackend(), LlmFallbackBackend)
 
 
@@ -254,213 +250,130 @@ def test_llm_token_budget_guard_prompts_and_respects_confirmation(monkeypatch: p
         unattended.refine_compact_lines(heavy_lines, total_pages=500)
 
 
-def test_windows_winrt_text_cleanup_and_two_column_gutter_split() -> None:
-    assert _clean_winrt_text("第 1 章 光 学 原 理") == "第1章 光学原理"
-    assert _clean_winrt_text("1.2 Wave Optics") == "1.2 Wave Optics"
-
-    # Simulate a WinRT OcrLine where left column + page + right column + page share a y-band
-    lines_data = [
-        {
-            "text": "第 1 章 几何光学 1 第 2 章 波动光学 45",
-            "words": [
-                {"t": "第", "x": 100, "y": 100, "w": 20, "h": 24},
-                {"t": "1", "x": 122, "y": 100, "w": 14, "h": 24},
-                {"t": "章", "x": 138, "y": 100, "w": 20, "h": 24},
-                {"t": "光", "x": 166, "y": 100, "w": 20, "h": 24},
-                {"t": "学", "x": 188, "y": 100, "w": 20, "h": 24},
-                {"t": "1", "x": 450, "y": 100, "w": 14, "h": 24},
-                {"t": "第", "x": 600, "y": 100, "w": 20, "h": 24},
-                {"t": "2", "x": 622, "y": 100, "w": 14, "h": 24},
-                {"t": "章", "x": 638, "y": 100, "w": 20, "h": 24},
-                {"t": "45", "x": 920, "y": 100, "w": 28, "h": 24},
-            ],
-        }
+def test_rapidocr_json_data_to_line_boxes_and_roi_mapping() -> None:
+    data = [
+        {"box": [[100, 100], [400, 100], [400, 130], [100, 130]], "text": "  第1章  光学原理  ", "score": 0.99},
+        {"box": [[880, 102], [920, 102], [920, 128], [880, 128]], "text": "12", "score": 0.98},
+        {"box": [[50, 200], [250, 200], [250, 225], [50, 225]], "text": "   ", "score": 0.50},
     ]
-    boxes = _words_to_line_boxes(lines_data, page_num=5, img_w=1000, img_h=1000, actual_y_max=1.0)
-    assert [b.text for b in boxes] == ["第1章 光学", "1", "第2章", "45"]
-    assert boxes[0].x == pytest.approx(0.1)
-    assert boxes[1].x == pytest.approx(0.45)
-    assert boxes[2].x == pytest.approx(0.6)
-    assert boxes[3].x == pytest.approx(0.92)
 
-
-def test_windows_winrt_powershell_batch_parser(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    pdf_path = tmp_path / "win_scan.pdf"
-    doc = pymupdf.open()
-    doc.new_page(width=600, height=800)
-    doc.save(str(pdf_path))
-    doc.close()
-
-    monkeypatch.setattr("core.backends.windows_ocr._find_powershell5", lambda: "powershell.exe")
-    monkeypatch.setattr("core.backends.windows_ocr._detect_winrt_python_flavor", lambda: None)
-
-    fake_stdout = json.dumps(
-        {
-            "pages": {
-                "1": [
-                    {
-                        "text": "1.1 Intro 12",
-                        "words": [
-                            {"t": "1.1", "x": 100, "y": 120, "w": 40, "h": 24},
-                            {"t": "Intro", "x": 150, "y": 120, "w": 80, "h": 24},
-                            {"t": "12", "x": 900, "y": 120, "w": 30, "h": 24},
-                        ],
-                    }
-                ]
-            }
-        }
+    # Full page mapping
+    out = _rapidjson_data_to_line_boxes(
+        data,
+        page_num=5,
+        img_w=1000.0,
+        img_h=1000.0,
+        roi_bounds=(0.0, 0.0, 1.0, 1.0),
     )
+    assert [b.text for b in out] == ["第1章 光学原理", "12"]
+    assert out[0].x == pytest.approx(0.1)
+    assert out[0].w == pytest.approx(0.3)
+    assert out[1].x == pytest.approx(0.88)
 
-    class _FakeProc:
-        returncode = 0
-        stdout = fake_stdout
-        stderr = ""
+    # Sub-ROI mapping (right strip x=0.75..1.0, y=0.2..0.8)
+    roi_out = _rapidjson_data_to_line_boxes(
+        [{"box": [[50, 100], [100, 100], [100, 150], [50, 150]], "text": "45", "score": 0.97}],
+        page_num=6,
+        img_w=200.0,
+        img_h=600.0,
+        roi_bounds=(0.75, 0.20, 0.25, 0.60),
+    )
+    assert len(roi_out) == 1
+    assert roi_out[0].text == "45"
+    assert roi_out[0].x == pytest.approx(0.75 + 0.25 * 0.25)
+    assert roi_out[0].y == pytest.approx(0.20 + (100 / 600.0) * 0.60)
 
-    monkeypatch.setattr("subprocess.run", lambda *a, **kw: _FakeProc())
-    backend = WindowsWinRtOcrBackend(prefer_powershell=True)
-    res = backend.ocr_pages(pdf_path, [1], fast=True)
-    assert 1 in res and [b.text for b in res[1]] == ["1.1 Intro", "12"]
 
-
-def test_registry_windows_routing_selects_winrt(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_registry_windows_and_linux_route_to_rapidocr(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("core.backends.registry.sys.platform", "win32")
-    monkeypatch.setattr(
-        "core.backends.windows_ocr._find_powershell5",
-        lambda: r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
-    )
-    monkeypatch.setattr(WindowsWinRtOcrBackend, "is_available", lambda self: True)
+    monkeypatch.setattr(RapidOcrBackend, "is_available", lambda self: True)
 
-    assert get_default_ocr_backend().name == "windows_winrt"
-    assert get_default_ocr_backend(preferred="winrt").name == "windows_winrt"
+    assert get_default_ocr_backend().name == "rapidocr"
+    assert get_default_ocr_backend(preferred="rapidocr").name == "rapidocr"
 
     caps = list_ocr_capabilities()
     assert caps["platform"] == "win32"
-    assert caps["active_backend"] == "windows_winrt"
-    assert caps["active_mode"] == "powershell5_batch"
+    assert caps["active_backend"] == "rapidocr"
+    assert caps["active_mode"] == "rapidocr_json:ppocrv4_mobile"
+    assert "windows_winrt" not in caps["backends"]
+
+    monkeypatch.setattr(RapidOcrBackend, "is_available", lambda self: False)
+    with pytest.raises(RuntimeError, match="rapidocr"):
+        get_default_ocr_backend()
 
 
-def test_windows_winrt_fixes_rgba_white_bg_crop_ratio_loop_error_and_partial_binding(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    import asyncio
-    from unittest.mock import patch
-
-    import core.backends.windows_ocr as win_mod
-
-    # BUG-4: Incomplete winrt namespace install must return None so PowerShell fallback stays usable
-    with patch.object(
-        win_mod,
-        "_has_module",
-        side_effect=lambda name: name.startswith("winrt.") and not name.endswith("storage.streams"),
-    ):
-        assert win_mod._detect_winrt_python_flavor() is None
-
-    # BUG-1 & BUG-2: In-process renderer uses opaque white-composited RGBA and exact integer-rounded crop ratio
-    pdf_path = tmp_path / "black_on_unpainted.pdf"
+def test_rapidocr_backend_renders_pdf_and_maps_rois(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    pdf_path = tmp_path / "scan_demo.pdf"
     doc = pymupdf.open()
-    page = doc.new_page(width=500, height=720)
-    page.insert_text((40, 60), "TEST", fontsize=24)
+    page = doc.new_page(width=500, height=700)
+    page.insert_text((40, 60), "Chapter 1", fontsize=20)
     doc.save(str(pdf_path))
     doc.close()
 
-    captured: list[tuple[int, bytes, int, int, float]] = []
-    backend = WindowsWinRtOcrBackend()
-    monkeypatch.setattr(win_mod, "_detect_winrt_python_flavor", lambda: "winrt")
-    monkeypatch.setattr(
-        backend,
-        "_ocr_in_process",
-        lambda flavor, rendered, languages=None: (captured.extend(rendered) or {1: []}),
-    )
-    backend.ocr_pages(pdf_path, [1], fast=False, y_max=0.25025)
-    assert len(captured) == 1
-    _, rgba_bytes, w, h, actual_y = captured[0]
-    assert len(rgba_bytes) == w * h * 4
-    # Corner background must be opaque white (255,255,255,255) and text must have black RGB contrast
-    assert tuple(rgba_bytes[:4]) == (255, 255, 255, 255)
-    assert min(rgba_bytes[0::4]) == 0
-    assert min(rgba_bytes[3::4]) == 255
-    assert actual_y == pytest.approx(h / 2200.0)
-    assert h == 551
+    seen_b64: list[str] = []
 
-    # BUG-3: Worker RuntimeError inside a running event loop must propagate directly, not trigger asyncio.run()
-    err_backend = WindowsWinRtOcrBackend()
-    monkeypatch.setattr(err_backend, "_load_winrt_modules", lambda _: (None, None, (None, None, None), None))
-    monkeypatch.setattr(err_backend, "_create_winrt_engine", lambda *_: None)
+    class _FakeWorker:
+        def recognize_base64(self, img_b64: str) -> list[dict[str, Any]]:
+            seen_b64.append(img_b64)
+            return [{"box": [[10, 10], [100, 10], [100, 30], [10, 30]], "text": "Chapter 1", "score": 0.99}]
 
-    async def _check_propagation() -> None:
-        with patch("concurrent.futures.Future.result", side_effect=RuntimeError("worker failure")):
-            with pytest.raises(RuntimeError, match="worker failure"):
-                err_backend._ocr_in_process("winrt", [])
+        def close(self) -> None:
+            pass
 
-    asyncio.run(_check_propagation())
+    backend = RapidOcrBackend(max_workers=1)
+
+    def _fake_ensure(desired_count: int) -> None:
+        del desired_count
+        if not backend._workers:
+            w = _FakeWorker()
+            backend._workers.append(w)  # type: ignore[arg-type]
+            backend._worker_queue.put(w)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(backend, "_ensure_workers", _fake_ensure)
+    res = backend.ocr_pages(pdf_path, [1], fast=True, rois=[(0.0, 0.0, 1.0, 0.25)])
+    assert len(seen_b64) == 1 and len(seen_b64[0]) > 50
+    assert [b.text for b in res[1]] == ["Chapter 1"]
+    assert res[1][0].y < 0.25
 
 
-def test_windows_winrt_in_process_uses_exclusive_engine_pool(monkeypatch: pytest.MonkeyPatch) -> None:
-    import asyncio
-    from types import SimpleNamespace
+def test_detect_toc_pages_uses_strip_probe_for_rapidocr_only(tmp_path: Path) -> None:
+    from core.pdf_engine import FULL_PAGE_ROI, detect_toc_pages
 
-    # Simulate Windows.Media.Ocr.OcrEngine raising WinError -2147467260 if two recognize_async run on the same instance
-    class _SingleOpEngine:
-        def __init__(self) -> None:
-            self.busy = False
+    pdf_path = tmp_path / "probe_split.pdf"
+    doc = pymupdf.open()
+    for _ in range(6):
+        doc.new_page(width=595, height=842)
+    doc.save(str(pdf_path))
+    doc.close()
 
-        async def recognize_async(self, sbmp: Any) -> Any:
-            del sbmp
-            if self.busy:
-                raise OSError("[WinError -2147467260] Another RecognizeAsync operation is already running!")
-            self.busy = True
-            try:
-                await asyncio.sleep(0.01)
-                return SimpleNamespace(
-                    lines=[
-                        SimpleNamespace(
-                            text="Chapter 1",
-                            words=[
-                                SimpleNamespace(
-                                    text="Chapter",
-                                    bounding_rect=SimpleNamespace(x=10, y=10, width=50, height=12),
-                                ),
-                                SimpleNamespace(
-                                    text="1",
-                                    bounding_rect=SimpleNamespace(x=64, y=10, width=10, height=12),
-                                ),
-                            ],
-                        )
-                    ]
-                )
-            finally:
-                self.busy = False
+    class _RecordingOcr:
+        def __init__(self, name: str) -> None:
+            self.name = name
+            self.seen_rois: list[Any] = []
 
-    class _FakeWriter:
-        def write_bytes(self, data: bytes) -> None:
-            self._data = data
+        def is_available(self) -> bool:
+            return True
 
-        def detach_buffer(self) -> bytes:
-            return self._data
+        def ocr_pages(self, pdf_path, pages, *, fast=False, languages=None, y_max=None, rois=None):  # noqa: ANN001, ANN202
+            del pdf_path, fast, languages, y_max
+            self.seen_rois.append(tuple(rois) if rois else None)
+            out: dict[int, list[LineBox]] = {}
+            for p in pages:
+                if p == 3:
+                    out[p] = [LineBox("Contents", 0.4, 0.1, 0.2, 0.03, page=p)]
+                else:
+                    out[p] = []
+            return out
 
-    class _FakeBmp:
-        @staticmethod
-        def create_copy_from_buffer(buf: Any, fmt: Any, w: int, h: int, alpha: Any) -> Any:
-            return (buf, fmt, w, h, alpha)
+    rapid_mock = _RecordingOcr("rapidocr")
+    detect_toc_pages(pdf_path, ocr_backend=rapid_mock)
+    assert rapid_mock.seen_rois
+    assert rapid_mock.seen_rois[0] == ((0.0, 0.0, 1.0, 0.28), (0.68, 0.28, 1.0, 1.0))
 
-        @staticmethod
-        def convert(sbmp: Any, fmt: Any) -> Any:
-            return (sbmp, fmt)
-
-    fmt_enum = SimpleNamespace(RGBA8="rgba", BGRA8="bgra")
-    alpha_enum = SimpleNamespace(STRAIGHT="straight")
-
-    created_engines: list[_SingleOpEngine] = []
-    backend = WindowsWinRtOcrBackend()
-    monkeypatch.setattr(backend, "_load_winrt_modules", lambda _: (None, None, (_FakeBmp, fmt_enum, alpha_enum), _FakeWriter))
-    monkeypatch.setattr(backend, "_create_winrt_engine", lambda *_: (created_engines.append(_SingleOpEngine()) or created_engines[-1]))
-
-    # 6 pages dispatched concurrently across pool of 4 independent engines must succeed with 0 WinError
-    rendered = [(p, b"\xff" * 16, 2, 2, 1.0) for p in range(1, 7)]
-    res = backend._ocr_in_process("winrt", rendered)
-    assert len(created_engines) == 4
-    assert sorted(res.keys()) == [1, 2, 3, 4, 5, 6]
-    assert all(res[p][0].text == "Chapter 1" for p in range(1, 7))
+    apple_mock = _RecordingOcr("apple_vision")
+    detect_toc_pages(pdf_path, ocr_backend=apple_mock)
+    assert apple_mock.seen_rois
+    assert apple_mock.seen_rois[0] == (FULL_PAGE_ROI,)
 
 
 def test_llm_refine_truncation_fails_fast_records_usage_and_qwen_auto_inferred(
@@ -498,32 +411,6 @@ def test_llm_refine_truncation_fails_fast_records_usage_and_qwen_auto_inferred(
 
     assert calls == [8192]
     assert backend.last_usage["total_tokens"] == 11692
-
-
-def test_winrt_words_to_line_boxes_glues_split_digits() -> None:
-    from core.backends.windows_ocr import _words_to_line_boxes
-
-    lines_data = [
-        {
-            "text": "12.2 实数舒尔 4 75",
-            "words": [
-                {"t": "12", "x": 100.0, "y": 200.0, "w": 22.0, "h": 24.0},
-                {"t": ".", "x": 124.0, "y": 200.0, "w": 6.0, "h": 24.0},
-                {"t": "2", "x": 132.0, "y": 200.0, "w": 12.0, "h": 24.0},
-                {"t": "实", "x": 160.0, "y": 200.0, "w": 24.0, "h": 24.0},
-                {"t": "数", "x": 185.0, "y": 200.0, "w": 24.0, "h": 24.0},
-                {"t": "舒", "x": 210.0, "y": 200.0, "w": 24.0, "h": 24.0},
-                {"t": "尔", "x": 235.0, "y": 200.0, "w": 24.0, "h": 24.0},
-                # Tight split page number '4' + '75' (gap=4px <= 0.42*24=10.08px)
-                {"t": "4", "x": 850.0, "y": 200.0, "w": 12.0, "h": 24.0},
-                {"t": "75", "x": 866.0, "y": 200.0, "w": 24.0, "h": 24.0},
-            ],
-        }
-    ]
-    boxes = _words_to_line_boxes(lines_data, page_num=15, img_w=1000.0, img_h=1400.0, actual_y_max=1.0)
-    assert len(boxes) == 2
-    assert boxes[0].text == "12.2 实数舒尔"
-    assert boxes[1].text == "475"
 
 
 def test_llm_repair_anomalous_nodes_sends_only_window_and_enforces_bounds(

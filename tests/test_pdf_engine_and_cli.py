@@ -362,3 +362,66 @@ def test_out_of_range_aborts_by_default_and_writes_with_force(tmp_path: Path) ->
     assert any("clamped" in w for w in res_force["verification"]["warnings"])
     out_nodes, total_p = get_outline(out_copy)
     assert out_nodes and all(1 <= n.pdf_page <= total_p for n in out_nodes)
+
+
+def test_extract_native_page_lines_preserves_split_space_spans() -> None:
+    """PyMuPDF 2.x emits space-only spans between words; native extraction must preserve word spaces."""
+    from core.pdf_engine import extract_native_page_lines
+
+    class _FakePage:
+        rect = pymupdf.Rect(0.0, 0.0, 432.0, 648.0)
+        rotation = 0
+        derotation_matrix = pymupdf.Matrix(1, 1)
+        rotation_matrix = pymupdf.Matrix(1, 1)
+
+        def get_text(self, mode: str, clip=None) -> dict:
+            assert mode == "dict"
+            del clip
+            return {
+                "blocks": [
+                    {
+                        "type": 0,
+                        "lines": [
+                            {
+                                "spans": [
+                                    {"text": "Preface", "bbox": (101.2, 80.0, 132.5, 90.0), "size": 10.0},
+                                    {"text": " ", "bbox": (132.5, 80.0, 135.8, 90.0), "size": 10.0},
+                                    {"text": "to", "bbox": (135.8, 80.0, 144.6, 90.0), "size": 10.0},
+                                    {"text": " ", "bbox": (144.6, 80.0, 148.0, 90.0), "size": 10.0},
+                                    {"text": "the", "bbox": (148.0, 80.0, 161.2, 90.0), "size": 10.0},
+                                    {"text": " ", "bbox": (161.2, 80.0, 164.5, 90.0), "size": 10.0},
+                                    {"text": "Edition", "bbox": (164.5, 80.0, 196.0, 90.0), "size": 10.0},
+                                    {"text": "ix", "bbox": (364.5, 80.0, 372.2, 90.0), "size": 10.0},
+                                ]
+                            },
+                            {
+                                "spans": [
+                                    {"text": "1.", "bbox": (50.0, 100.0, 58.0, 110.0), "size": 10.0},
+                                    {"text": "1", "bbox": (58.2, 100.0, 64.0, 110.0), "size": 10.0},
+                                    {"text": "Optics", "bbox": (68.0, 100.0, 100.0, 110.0), "size": 10.0},
+                                    {"text": "Basics", "bbox": (103.5, 100.0, 135.0, 110.0), "size": 10.0},
+                                ]
+                            },
+                            {
+                                "spans": [
+                                    {"text": "第", "bbox": (50.0, 120.0, 62.0, 132.0), "size": 12.0},
+                                    {"text": "一", "bbox": (63.5, 120.0, 75.5, 132.0), "size": 12.0},
+                                    {"text": "章", "bbox": (77.0, 120.0, 89.0, 132.0), "size": 12.0},
+                                ]
+                            },
+                        ],
+                    }
+                ]
+            }
+
+    class _FakeDoc:
+        def __len__(self) -> int:
+            return 1
+
+        def __getitem__(self, idx: int) -> _FakePage:
+            assert idx == 0
+            return _FakePage()
+
+    boxes = extract_native_page_lines(_FakeDoc(), [1])[1]  # type: ignore[arg-type]
+    texts = [b.text for b in boxes]
+    assert texts == ["Preface to the Edition", "ix", "1.1 Optics Basics", "第一章"]

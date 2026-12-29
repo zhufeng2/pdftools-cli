@@ -177,18 +177,24 @@ def extract_native_page_lines(
             if block.get("type") != 0:
                 continue
             for line in block.get("lines", []):
-                raw_spans = [s for s in line.get("spans", []) if str(s.get("text", "")).strip()]
-                if not raw_spans:
-                    continue
-                span_items: list[tuple[dict[str, Any], pymupdf.Rect]] = []
-                for sp in raw_spans:
+                span_items: list[tuple[dict[str, Any], pymupdf.Rect, bool]] = []
+                had_ws_before = False
+                for sp in line.get("spans", []):
+                    raw_txt = str(sp.get("text", ""))
+                    if not raw_txt.strip():
+                        if raw_txt:
+                            had_ws_before = True
+                        continue
                     r = pymupdf.Rect(sp["bbox"])
                     if rot_mat is not None:
                         r = r * rot_mat
-                    span_items.append((sp, r))
+                    span_items.append((sp, r, had_ws_before))
+                    had_ws_before = False
+                if not span_items:
+                    continue
                 # Split spans into separate boxes when separated by a wide horizontal gap
                 # (preserves detached right-aligned page numbers in digital PDFs).
-                groups: list[list[tuple[dict[str, Any], pymupdf.Rect]]] = [[span_items[0]]]
+                groups: list[list[tuple[dict[str, Any], pymupdf.Rect, bool]]] = [[span_items[0]]]
                 for item in span_items[1:]:
                     prev_x1 = float(groups[-1][-1][1].x1)
                     cur_x0 = float(item[1].x0)
@@ -198,13 +204,36 @@ def extract_native_page_lines(
                         groups[-1].append(item)
 
                 for grp in groups:
-                    text = "".join(str(sp["text"]) for sp, _ in grp).strip()
+                    parts: list[str] = []
+                    prev_r: pymupdf.Rect | None = None
+                    prev_size = 0.0
+                    for sp, r, ws_before in grp:
+                        s_txt = str(sp["text"])
+                        cur_size = float(sp.get("size") or 0.0) or max(1.0, float(r.height))
+                        if parts:
+                            prev_txt = parts[-1]
+                            if prev_txt and s_txt and not prev_txt[-1].isspace() and not s_txt[0].isspace():
+                                gap = float(r.x0) - float(prev_r.x1) if prev_r is not None else 0.0
+                                ref_size = min(prev_size, cur_size) if prev_size > 0 else cur_size
+                                both_cjk = (
+                                    "\u4e00" <= prev_txt[-1] <= "\u9fff"
+                                    and "\u4e00" <= s_txt[0] <= "\u9fff"
+                                )
+                                need_space = ws_before or (
+                                    gap >= max(1.2, ref_size * (0.45 if both_cjk else 0.18))
+                                )
+                                if need_space:
+                                    parts.append(" ")
+                        parts.append(s_txt)
+                        prev_r = r
+                        prev_size = cur_size
+                    text = "".join(parts).strip()
                     if not text:
                         continue
-                    x0 = min(float(r.x0) for _, r in grp)
-                    y0 = min(float(r.y0) for _, r in grp)
-                    x1 = max(float(r.x1) for _, r in grp)
-                    y1 = max(float(r.y1) for _, r in grp)
+                    x0 = min(float(r.x0) for _, r, _ in grp)
+                    y0 = min(float(r.y0) for _, r, _ in grp)
+                    x1 = max(float(r.x1) for _, r, _ in grp)
+                    y1 = max(float(r.y1) for _, r, _ in grp)
                     boxes.append(
                         LineBox(
                             text=text,
@@ -742,6 +771,10 @@ def detect_toc_pages(
 
     supports_rois = _backend_supports_rois(ocr_backend)
     wide_right_roi: tuple[RoiTuple, ...] = ((0.65, 0.0, 1.0, 1.0),)
+    # Windows/Linux RapidOCR CPU probe: non-overlapping top-banner + right-page-number strips
+    # skip dense left/middle prose on front-matter pages while leaving macOS Apple Vision untouched.
+    use_rapid_strip_probe = supports_rois and getattr(ocr_backend, "name", "") == "rapidocr"
+    rapid_probe_rois: tuple[RoiTuple, ...] = ((0.0, 0.0, 1.0, 0.28), (0.68, 0.28, 1.0, 1.0))
 
     state = "SEARCHING"
     start_page = None
@@ -762,9 +795,14 @@ def detect_toc_pages(
         batch_end = min(hard_cap if state == "IN_TOC" else search_cap, cur + batch_size - 1)
         batch_pages = list(range(cur, batch_end + 1))
 
-        # Pages 1..15 (and all IN_TOC pages): scan FULL PAGE so TOC banners at ANY coordinate are never clipped
-        use_full_fast = cur <= 15 or state == "IN_TOC"
-        use_rois = (FULL_PAGE_ROI,) if use_full_fast else wide_right_roi
+        # macOS Apple Vision (and other backends): keep full-page fast ANE probe on p1..15 & IN_TOC untouched.
+        # RapidOCR (CPU): use lightweight top-banner + right-strip ROIs to avoid OCRing full prose pages.
+        if use_rapid_strip_probe:
+            use_full_fast = False
+            use_rois = rapid_probe_rois
+        else:
+            use_full_fast = cur <= 15 or state == "IN_TOC"
+            use_rois = (FULL_PAGE_ROI,) if use_full_fast else wide_right_roi
         if supports_rois:
             batch_boxes = ocr_backend.ocr_pages(
                 pdf_path,

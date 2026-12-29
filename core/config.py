@@ -108,7 +108,7 @@ def get_max_llm_tokens(default: int = 6000, config_path: Path | None = None) -> 
 
 
 def get_ocr_backend(default: str = "auto", config_path: Path | None = None) -> str:
-    """Return preferred OS-native local OCR backend ('auto', 'apple', 'winrt')."""
+    """Return preferred local OCR backend ('auto', 'apple', 'rapidocr')."""
     env_val = os.environ.get("PDFTOOLS_OCR_BACKEND", "").strip().lower()
     if env_val:
         return env_val

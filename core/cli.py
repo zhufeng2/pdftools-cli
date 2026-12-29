@@ -223,9 +223,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_auto.add_argument("--toc-pages", default=None, help="Explicit 1-based TOC page range, e.g. 7-15")
     p_auto.add_argument(
         "--ocr",
-        choices=("auto", "apple", "winrt"),
+        choices=("auto", "apple", "rapidocr"),
         default=None,
-        help="OS-native local OCR backend for scanned PDFs (default: auto; macOS=apple, Windows=winrt)",
+        help="Local OCR backend for scanned PDFs (default: auto; macOS=apple, Windows/Linux=rapidocr)",
     )
     p_auto.add_argument(
         "--llm",
@@ -283,9 +283,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_read.add_argument("--max-pages", type=int, default=10, help="Maximum pages to extract (default: 10)")
     p_read.add_argument(
         "--ocr",
-        choices=("auto", "apple", "winrt"),
+        choices=("auto", "apple", "rapidocr"),
         default=None,
-        help="OS-native local OCR backend for scanned PDFs (default: auto)",
+        help="Local OCR backend for scanned PDFs (default: auto; macOS=apple, Windows/Linux=rapidocr)",
     )
 
     # split

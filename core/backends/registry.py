@@ -1,4 +1,4 @@
-"""Platform-aware backend registry for ultra-light OS-native OCR and opt-in LLM providers."""
+"""Platform-aware backend registry for local OCR (Apple Vision on macOS, RapidOCR on Windows/Linux) and opt-in LLM providers."""
 from __future__ import annotations
 
 import sys
@@ -7,14 +7,14 @@ from typing import Any
 from core.backends.apple_vision import AppleVisionOcrBackend
 from core.backends.base import LlmFallbackBackend, OcrBackend
 from core.backends.glm_llm import GlmLlmBackend
-from core.backends.windows_ocr import WindowsWinRtOcrBackend
+from core.backends.rapid_ocr import RapidOcrBackend
 from core.config import get_ocr_backend
 
-VALID_OCR_BACKENDS = ("auto", "apple", "winrt")
+VALID_OCR_BACKENDS = ("auto", "apple", "rapidocr")
 
 
 def get_default_ocr_backend(*, preferred: str | None = None) -> OcrBackend:
-    """Select the OS-native local OCR backend (0 MB model weights)."""
+    """Select the local OCR backend (macOS=Apple Vision; Windows/Linux=RapidOCR ONNX)."""
     pref = (preferred or get_ocr_backend(default="auto")).strip().lower()
     if pref not in VALID_OCR_BACKENDS:
         raise ValueError(
@@ -27,48 +27,50 @@ def get_default_ocr_backend(*, preferred: str | None = None) -> OcrBackend:
             raise RuntimeError("Apple Vision OCR requires macOS with clang (Xcode Command Line Tools)")
         return vision
 
-    if pref == "winrt":
-        winrt = WindowsWinRtOcrBackend()
-        if not winrt.is_available():
-            raise RuntimeError("Windows WinRT OCR (Windows.Media.Ocr) is only available on Windows 10/11")
-        return winrt
+    if pref == "rapidocr":
+        rapid = RapidOcrBackend()
+        if not rapid.is_available():
+            raise RuntimeError(
+                "RapidOCR-json backend is unavailable. Download RapidOCR-json into ~/.cache/pdftools-cli/rapidocr-json/ "
+                "or set PDFTOOLS_RAPIDOCR_EXE."
+            )
+        return rapid
 
     if sys.platform == "darwin":
         vision = AppleVisionOcrBackend()
         if vision.is_available():
             return vision
+        rapid = RapidOcrBackend()
+        if rapid.is_available():
+            return rapid
         raise RuntimeError(
-            "No local OCR backend available on macOS: clang (Xcode Command Line Tools) is required for Vision.framework"
+            "No local OCR backend available on macOS: install Xcode Command Line Tools for Apple Vision, "
+            "or place RapidOCR-json under ~/.cache/pdftools-cli/rapidocr-json/"
         )
 
-    if sys.platform == "win32":
-        winrt = WindowsWinRtOcrBackend()
-        if winrt.is_available():
-            return winrt
-        raise RuntimeError(
-            "Windows WinRT OCR (Windows.Media.Ocr) is unavailable on this host. "
-            "Requires Windows 10/11; for fastest in-process async OCR run: pip install -e '.[windows]'"
-        )
-
+    rapid = RapidOcrBackend()
+    if rapid.is_available():
+        return rapid
     raise RuntimeError(
-        "No OS-native local OCR backend is available on this platform "
-        "(native digital PDFs work everywhere without OCR; scanned PDFs use Apple Vision on macOS or Windows.Media.Ocr on Windows 10/11)."
+        "No local OCR backend available on this host. "
+        "Native digital PDFs work without OCR; for scanned PDFs on Windows/Linux download RapidOCR-json "
+        "into ~/.cache/pdftools-cli/rapidocr-json/ or set PDFTOOLS_RAPIDOCR_EXE."
     )
 
 
 def list_ocr_capabilities() -> dict[str, Any]:
-    """Return a diagnostic summary of OS-native local OCR backends on this host."""
+    """Return a diagnostic summary of local OCR backends on this host."""
     vision = AppleVisionOcrBackend()
-    winrt = WindowsWinRtOcrBackend()
-    winrt_desc = winrt.describe()
+    rapid = RapidOcrBackend()
+    rapid_desc = rapid.describe()
 
     active_name: str | None = None
     active_mode: str | None = None
     try:
         chosen = get_default_ocr_backend()
         active_name = chosen.name
-        if isinstance(chosen, WindowsWinRtOcrBackend):
-            active_mode = winrt_desc.get("mode")
+        if isinstance(chosen, RapidOcrBackend):
+            active_mode = rapid_desc.get("mode")
     except RuntimeError:
         pass
 
@@ -79,7 +81,7 @@ def list_ocr_capabilities() -> dict[str, Any]:
         "active_mode": active_mode,
         "backends": {
             "apple_vision": {"available": vision.is_available()},
-            "windows_winrt": winrt_desc,
+            "rapidocr": rapid_desc,
         },
     }
 
