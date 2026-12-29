@@ -253,7 +253,8 @@ def test_llm_token_budget_guard_prompts_and_respects_confirmation(monkeypatch: p
 def test_rapidocr_json_data_to_line_boxes_and_roi_mapping() -> None:
     data = [
         {"box": [[100, 100], [400, 100], [400, 130], [100, 130]], "text": "  第1章  光学原理  ", "score": 0.99},
-        {"box": [[880, 102], [920, 102], [920, 128], [880, 128]], "text": "12", "score": 0.98},
+        {"box": [[880, 102], [920, 102], [920, 128], [880, 128]], "text": "12", "score": 0.0},
+        {"box": [[50, 150], [200, 150], [200, 175], [50, 175]], "text": "missing score"},
         {"box": [[50, 200], [250, 200], [250, 225], [50, 225]], "text": "   ", "score": 0.50},
     ]
 
@@ -265,10 +266,12 @@ def test_rapidocr_json_data_to_line_boxes_and_roi_mapping() -> None:
         img_h=1000.0,
         roi_bounds=(0.0, 0.0, 1.0, 1.0),
     )
-    assert [b.text for b in out] == ["第1章 光学原理", "12"]
+    assert [b.text for b in out] == ["第1章 光学原理", "12", "missing score"]
     assert out[0].x == pytest.approx(0.1)
     assert out[0].w == pytest.approx(0.3)
     assert out[1].x == pytest.approx(0.88)
+    assert out[1].confidence == pytest.approx(0.0)
+    assert out[2].confidence == pytest.approx(0.95)
 
     # Sub-ROI mapping (right strip x=0.75..1.0, y=0.2..0.8)
     roi_out = _rapidjson_data_to_line_boxes(
@@ -433,10 +436,18 @@ def test_rapidocr_ncnn_discovery_and_model_resolution(tmp_path: Path, monkeypatc
         (ncnn_dir / "models" / f"{base}.bin").write_bytes(b"b")
     (ncnn_dir / "models" / "paddleocr_keys.txt").write_bytes(b"k\n")
 
+    monkeypatch.setattr("core.backends.rapid_ocr.sys.platform", "win32")
     assert find_rapidocr_json_exe(tmp_path) == ncnn_exe.resolve()
     assert _detect_engine_kind(ncnn_exe) == "ncnn"
     _, det, cls, rec, keys = _resolve_model_paths(ncnn_exe)
     assert (det, cls, rec, keys) == ("ch_PP-OCRv3_det", "cls-sim-op", "ch_PP-OCRv3_rec", "paddleocr_keys.txt")
+
+    # On macOS, .exe binaries must be ignored in favor of native executable
+    native_onnx = onnx_dir / "RapidOCR-json"
+    native_onnx.write_bytes(b"")
+    monkeypatch.setattr("core.backends.rapid_ocr.sys.platform", "darwin")
+    assert find_rapidocr_json_exe(tmp_path) == native_onnx.resolve()
+    monkeypatch.setattr("core.backends.rapid_ocr.sys.platform", "win32")
 
     # Removing one required .bin must fail validation
     (ncnn_dir / "models" / "ch_PP-OCRv3_rec.bin").unlink()
@@ -578,6 +589,44 @@ def test_rapidocr_ncnn_batch_pipe_dispatch(tmp_path: Path, monkeypatch: pytest.M
     backend.ocr_pages(pdf_path, [1], fast=True)
     backend.ocr_pages(pdf_path, [1], fast=False)
     assert single_calls == [2, 4]
+
+
+def test_rapidocr_worker_drains_stderr_and_times_out_to_cpu_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from core.backends.rapid_ocr import _RapidJsonWorker
+
+    # 1. Flooding >128 KB to stderr before init must NOT deadlock
+    flood_code = (
+        "import sys;"
+        "sys.stderr.write('V' * 150000 + '\\n'); sys.stderr.flush();"
+        "print('RapidOcrNcnn-json ready (gpu=0, gpu_count=1, threads=4, concurrency=4, batch=1, dyn_conc=1)', flush=True);"
+        "print('OCR init completed.', flush=True);"
+        "sys.stdin.read()"
+    )
+    w_flood = _RapidJsonWorker([sys.executable, "-u", "-c", flood_code])
+    try:
+        assert w_flood.gpu_active is True and w_flood.supports_batch is True
+    finally:
+        w_flood.close()
+
+    # 2. Hanging GPU init must time out quickly and fall back to CPU worker
+    monkeypatch.setenv("PDFTOOLS_OCR_INIT_TIMEOUT", "0.5")
+    hang_code = "import time; time.sleep(10)"
+    cpu_ok_code = (
+        "import sys;"
+        "print('RapidOcrNcnn-json ready (gpu=-1, gpu_count=0, threads=4, concurrency=1, batch=1, dyn_conc=1)', flush=True);"
+        "print('OCR init completed.', flush=True);"
+        "sys.stdin.read()"
+    )
+    w_fb = _RapidJsonWorker(
+        [sys.executable, "-u", "-c", hang_code],
+        fallback_cmd=[sys.executable, "-u", "-c", cpu_ok_code],
+    )
+    try:
+        assert w_fb.gpu_active is False and w_fb.gpu_index == -1
+    finally:
+        w_fb.close()
 
 
 def test_llm_refine_truncation_fails_fast_records_usage_and_qwen_auto_inferred(

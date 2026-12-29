@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import atexit
 import base64
+from collections import deque
 import concurrent.futures
 import ctypes
 from dataclasses import dataclass
@@ -196,6 +197,17 @@ def _resolve_requested_gpu(engine_kind: str) -> int:
     return 0
 
 
+def _resolve_init_timeout() -> float:
+    """Resolve worker initialization timeout seconds from PDFTOOLS_OCR_INIT_TIMEOUT."""
+    raw = os.environ.get("PDFTOOLS_OCR_INIT_TIMEOUT", "").strip()
+    if raw:
+        try:
+            return max(0.1, float(raw))
+        except ValueError:
+            pass
+    return 20.0
+
+
 def find_rapidocr_json_exe(cache_dir: Path | None = None) -> Path | None:
     """Locate RapidOcrNcnn-json or RapidOCR-json executable from env var, cache dir, or PATH."""
     env_exe = os.environ.get("PDFTOOLS_RAPIDOCR_EXE", "").strip()
@@ -205,17 +217,15 @@ def find_rapidocr_json_exe(cache_dir: Path | None = None) -> Path | None:
             return cand.resolve()
 
     pref = os.environ.get("PDFTOOLS_OCR_ENGINE", "").strip().lower()
+    is_win = sys.platform == "win32"
     if pref == "ncnn":
-        direct_names: tuple[str, ...] = ("RapidOcrNcnn-json.exe", "RapidOcrNcnn-json")
+        direct_names: tuple[str, ...] = ("RapidOcrNcnn-json.exe",) if is_win else ("RapidOcrNcnn-json",)
     elif pref == "onnx":
-        direct_names = ("RapidOCR-json.exe", "RapidOCR-json")
+        direct_names = ("RapidOCR-json.exe",) if is_win else ("RapidOCR-json",)
+    elif is_win:
+        direct_names = ("RapidOcrNcnn-json.exe", "RapidOCR-json.exe")
     else:
-        direct_names = (
-            "RapidOcrNcnn-json.exe",
-            "RapidOcrNcnn-json",
-            "RapidOCR-json.exe",
-            "RapidOCR-json",
-        )
+        direct_names = ("RapidOcrNcnn-json", "RapidOCR-json")
 
     root = (cache_dir or DEFAULT_CACHE_DIR).expanduser()
     if root.is_dir():
@@ -332,7 +342,8 @@ def _rapidjson_data_to_line_boxes(
         x1 = max(x0, min(1.0, ax0 + (max_x / safe_w) * aw))
         y0 = max(0.0, min(1.0, ay0 + (min_y / safe_h) * ah))
         y1 = max(y0, min(1.0, ay0 + (max_y / safe_h) * ah))
-        conf = float(item.get("score", 0.95) or 0.95)
+        raw_score = item.get("score")
+        conf = 0.95 if raw_score is None else float(raw_score)
         out.append(
             LineBox(
                 text=text,
@@ -363,8 +374,14 @@ class _RapidJsonWorker:
         self.concurrency: int = 1
         self._start()
 
-    def _launch_once(self, cmd: list[str]) -> tuple[subprocess.Popen[str], int, bool, int, bool]:
+    def _launch_once(
+        self,
+        cmd: list[str],
+        *,
+        init_timeout: float | None = None,
+    ) -> tuple[subprocess.Popen[str], int, bool, int, bool]:
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
+        eff_timeout = _resolve_init_timeout() if init_timeout is None else max(0.1, float(init_timeout))
         proc = subprocess.Popen(
             cmd,
             stdin=subprocess.PIPE,
@@ -376,33 +393,85 @@ class _RapidJsonWorker:
             creationflags=creationflags,
         )
         assert proc.stdout is not None
+        stderr_tail: deque[str] = deque(maxlen=32)
+
+        def _drain_stderr() -> None:
+            if proc.stderr is None:
+                return
+            try:
+                for err_line in proc.stderr:
+                    stripped_err = err_line.strip()
+                    if stripped_err:
+                        stderr_tail.append(stripped_err)
+            except Exception:
+                pass
+
+        stderr_thread = threading.Thread(target=_drain_stderr, daemon=True)
+        stderr_thread.start()
+
+        timed_out = threading.Event()
+        state_lock = threading.Lock()
+        init_done = False
+
+        def _on_timeout() -> None:
+            with state_lock:
+                if init_done:
+                    return
+                timed_out.set()
+            try:
+                proc.kill()
+            except Exception:
+                pass
+
+        timer = threading.Timer(eff_timeout, _on_timeout)
+        timer.daemon = True
+        timer.start()
+
         init_lines: list[str] = []
         gpu_idx = -1
         supports_batch = False
         supports_dyn_conc = False
         concurrency = 1
-        while True:
-            line = proc.stdout.readline()
-            if not line:
-                err_out = proc.stderr.read().strip() if proc.stderr else ""
-                proc.terminate()
-                raise RuntimeError(
-                    f"RapidOCR-json exited before initialization: {' | '.join(init_lines)} {err_out}".strip()
-                )
-            stripped = line.strip()
-            init_lines.append(stripped)
-            m = _GPU_INIT_RE.search(stripped)
-            if m:
-                gpu_idx = int(m.group(1))
-            cm = _CONC_INIT_RE.search(stripped)
-            if cm:
-                concurrency = max(1, int(cm.group(1)))
-            if "batch=1" in stripped:
-                supports_batch = True
-            if "dyn_conc=1" in stripped:
-                supports_dyn_conc = True
-            if "OCR init completed." in line:
-                break
+        try:
+            while True:
+                line = proc.stdout.readline()
+                if not line:
+                    try:
+                        if proc.poll() is None:
+                            proc.terminate()
+                        proc.wait(timeout=1.0)
+                    except Exception:
+                        try:
+                            proc.kill()
+                        except Exception:
+                            pass
+                    stderr_thread.join(timeout=1.0)
+                    err_out = " | ".join(stderr_tail)
+                    reason = (
+                        f"RapidOCR-json timed out after {eff_timeout:.1f}s during initialization"
+                        if timed_out.is_set()
+                        else "RapidOCR-json exited before initialization"
+                    )
+                    raise RuntimeError(f"{reason}: {' | '.join(init_lines)} {err_out}".strip())
+                stripped = line.strip()
+                init_lines.append(stripped)
+                m = _GPU_INIT_RE.search(stripped)
+                if m:
+                    gpu_idx = int(m.group(1))
+                cm = _CONC_INIT_RE.search(stripped)
+                if cm:
+                    concurrency = max(1, int(cm.group(1)))
+                if "batch=1" in stripped:
+                    supports_batch = True
+                if "dyn_conc=1" in stripped:
+                    supports_dyn_conc = True
+                if "OCR init completed." in line:
+                    with state_lock:
+                        if not timed_out.is_set():
+                            init_done = True
+                            break
+        finally:
+            timer.cancel()
         return proc, gpu_idx, supports_batch, concurrency, supports_dyn_conc
 
     def _start(self) -> None:
