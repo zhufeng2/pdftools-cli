@@ -1,0 +1,328 @@
+name: Build InkMark PDF (macOS Universal)
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "GitHub Release tag name (used when publish_release is true)"
+        required: false
+        default: "v0.1.0"
+        type: string
+      publish_release:
+        description: "Attach DMG & CLI tarball to GitHub Release"
+        required: false
+        default: false
+        type: boolean
+  push:
+    tags:
+      - "v*"
+    branches:
+      - main
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "crates/pdftools-core/**"
+      - "crates/pdftools-app/**"
+      - ".github/workflows/build-macos.yml"
+  pull_request:
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "crates/pdftools-core/**"
+      - "crates/pdftools-app/**"
+      - ".github/workflows/build-macos.yml"
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos-universal:
+    runs-on: macos-14
+
+    env:
+      CARGO_TERM_COLOR: always
+      MACOSX_DEPLOYMENT_TARGET: "12.0"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (arm64 + x86_64)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+          components: clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Clippy and native macOS unit tests
+        run: |
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace
+
+      - name: Build release binaries (Apple Silicon + Intel)
+        run: |
+          cargo build --release --target aarch64-apple-darwin -p pdftools
+          cargo build --release --target x86_64-apple-darwin -p pdftools
+
+      - name: Combine Universal Binary (lipo) and smoke-test CLI
+        run: |
+          set -euo pipefail
+          mkdir -p dist/universal
+          lipo -create \
+            target/aarch64-apple-darwin/release/pdftools \
+            target/x86_64-apple-darwin/release/pdftools \
+            -output dist/universal/inkmark-pdf
+          chmod +x dist/universal/inkmark-pdf
+          lipo -info dist/universal/inkmark-pdf
+          dist/universal/inkmark-pdf config show --json
+
+      - name: Generate InkMark AppIcon.icns
+        run: |
+          set -euo pipefail
+          mkdir -p dist/icon/AppIcon.iconset
+          python3 - <<'PY'
+          import math
+          import struct
+          import zlib
+
+          W = H = 512
+
+          def dist_seg(px, py, ax, ay, bx, by):
+              vx, vy = bx - ax, by - ay
+              len2 = vx * vx + vy * vy
+              t = max(0.0, min(1.0, ((px - ax) * vx + (py - ay) * vy) / len2)) if len2 > 1e-6 else 0.0
+              dx, dy = px - (ax + t * vx), py - (ay + t * vy)
+              return math.hypot(dx, dy)
+
+          def sd_rbox(px, py, cx, cy, hx, hy, r):
+              qx = abs(px - cx) - (hx - r)
+              qy = abs(py - cy) - (hy - r)
+              return math.hypot(max(qx, 0.0), max(qy, 0.0)) + min(max(qx, qy), 0.0) - r
+
+          # Scale 32x32 brand geometry from crates/pdftools-app/src/main.rs to 512x512
+          S = W / 32.0
+          book_segs = [
+              (16.0 * S, 10.6 * S, 16.0 * S, 22.8 * S),
+              (16.0 * S, 11.0 * S, 12.6 * S, 9.6 * S),
+              (12.6 * S, 9.6 * S, 7.8 * S, 10.6 * S),
+              (7.8 * S, 10.6 * S, 7.8 * S, 21.4 * S),
+              (7.8 * S, 21.4 * S, 12.6 * S, 20.8 * S),
+              (12.6 * S, 20.8 * S, 16.0 * S, 22.8 * S),
+              (16.0 * S, 11.0 * S, 19.4 * S, 9.6 * S),
+              (19.4 * S, 9.6 * S, 24.2 * S, 10.6 * S),
+              (24.2 * S, 10.6 * S, 24.2 * S, 21.4 * S),
+              (24.2 * S, 21.4 * S, 19.4 * S, 20.8 * S),
+              (19.4 * S, 20.8 * S, 16.0 * S, 22.8 * S),
+          ]
+          page_lines = [
+              (10.0 * S, 13.8 * S, 13.8 * S, 13.8 * S),
+              (10.0 * S, 16.6 * S, 13.8 * S, 16.6 * S),
+              (18.2 * S, 13.8 * S, 22.0 * S, 13.8 * S),
+              (18.2 * S, 16.6 * S, 22.0 * S, 16.6 * S),
+          ]
+
+          bg_fill = (165, 209, 255)   # #A5D1FF
+          bg_border = (45, 91, 143)   # #2D5B8F
+          page_fill = (236, 245, 255) # #ECF5FF
+          book_ink = (11, 37, 69)     # #0B2545
+
+          cx = cy = 16.0 * S
+          hx = hy = 13.8 * S
+          rad = 6.8 * S
+          border_w = 1.15 * S
+          stroke_r = 0.95 * S
+          line_r = 0.58 * S
+          bx0, bx1 = 8.2 * S, 23.8 * S
+          by0, by1 = 10.4 * S, 21.2 * S
+
+          raw = bytearray()
+          for y in range(H):
+              raw.append(0)
+              py = y + 0.5
+              in_by = by0 <= py <= by1
+              for x in range(W):
+                  px = x + 0.5
+                  sd = sd_rbox(px, py, cx, cy, hx, hy, rad)
+                  if sd >= 1.0:
+                      raw.extend((0, 0, 0, 0))
+                      continue
+                  alpha = 255 if sd <= -1.0 else int(max(0.0, min(1.0, (1.0 - sd) * 0.5)) * 255.0 + 0.5)
+                  col = bg_border if sd > -border_w else bg_fill
+                  if in_by and bx0 <= px <= bx1:
+                      col = page_fill
+                  min_d = 1e9
+                  for ax, ay, bx, by in book_segs:
+                      d = dist_seg(px, py, ax, ay, bx, by)
+                      if d < min_d:
+                          min_d = d
+                  if min_d <= stroke_r:
+                      col = book_ink
+                  else:
+                      ld = 1e9
+                      for ax, ay, bx, by in page_lines:
+                          d = dist_seg(px, py, ax, ay, bx, by)
+                          if d < ld:
+                              ld = d
+                      if ld <= line_r:
+                          col = bg_border
+                  raw.extend((col[0], col[1], col[2], alpha))
+
+          def png_chunk(tag, data):
+              crc = zlib.crc32(tag + data) & 0xFFFFFFFF
+              return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", crc)
+
+          ihdr = struct.pack(">IIBBBBB", W, H, 8, 6, 0, 0, 0)
+          png = (
+              b"\x89PNG\r\n\x1a\n"
+              + png_chunk(b"IHDR", ihdr)
+              + png_chunk(b"IDAT", zlib.compress(bytes(raw), 6))
+              + png_chunk(b"IEND", b"")
+          )
+          with open("dist/icon/base_512.png", "wb") as f:
+              f.write(png)
+          PY
+
+          ICONSET="dist/icon/AppIcon.iconset"
+          BASE="dist/icon/base_512.png"
+          sips -z 16 16     "$BASE" --out "$ICONSET/icon_16x16.png"      >/dev/null
+          sips -z 32 32     "$BASE" --out "$ICONSET/icon_16x16@2x.png"   >/dev/null
+          sips -z 32 32     "$BASE" --out "$ICONSET/icon_32x32.png"      >/dev/null
+          sips -z 64 64     "$BASE" --out "$ICONSET/icon_32x32@2x.png"   >/dev/null
+          sips -z 128 128   "$BASE" --out "$ICONSET/icon_128x128.png"    >/dev/null
+          sips -z 256 256   "$BASE" --out "$ICONSET/icon_128x128@2x.png" >/dev/null
+          sips -z 256 256   "$BASE" --out "$ICONSET/icon_256x256.png"    >/dev/null
+          sips -z 512 512   "$BASE" --out "$ICONSET/icon_256x256@2x.png" >/dev/null
+          cp "$BASE" "$ICONSET/icon_512x512.png"
+          sips -z 1024 1024 "$BASE" --out "$ICONSET/icon_512x512@2x.png" >/dev/null
+          iconutil -c icns "$ICONSET" -o dist/icon/AppIcon.icns
+          ls -lh dist/icon/AppIcon.icns
+
+      - name: Package InkMark PDF.app bundle and ad-hoc codesign
+        run: |
+          set -euo pipefail
+          APP_VERSION=$(python3 - <<'PY'
+          import os, re
+          ref = os.environ.get("GITHUB_REF_NAME", "")
+          if ref.startswith("v") and len(ref) > 1:
+              print(ref[1:])
+          else:
+              txt = open("crates/pdftools-app/Cargo.toml", encoding="utf-8").read()
+              m = re.search(r'^version\s*=\s*"([^"]+)"', txt, re.M)
+              print(m.group(1) if m else "0.1.0")
+          PY
+          )
+          APP="dist/InkMark PDF.app"
+          rm -rf "$APP"
+          mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+          cp dist/universal/inkmark-pdf "$APP/Contents/MacOS/inkmark-pdf"
+          chmod +x "$APP/Contents/MacOS/inkmark-pdf"
+          cp dist/icon/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
+          printf 'APPL????' > "$APP/Contents/PkgInfo"
+
+          cat > "$APP/Contents/Info.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleDevelopmentRegion</key>
+            <string>zh_CN</string>
+            <key>CFBundleDisplayName</key>
+            <string>InkMark PDF</string>
+            <key>CFBundleExecutable</key>
+            <string>inkmark-pdf</string>
+            <key>CFBundleIconFile</key>
+            <string>AppIcon</string>
+            <key>CFBundleIdentifier</key>
+            <string>com.inkmark.pdf</string>
+            <key>CFBundleInfoDictionaryVersion</key>
+            <string>6.0</string>
+            <key>CFBundleName</key>
+            <string>InkMark PDF</string>
+            <key>CFBundlePackageType</key>
+            <string>APPL</string>
+            <key>CFBundleShortVersionString</key>
+            <string>${APP_VERSION}</string>
+            <key>CFBundleVersion</key>
+            <string>${APP_VERSION}</string>
+            <key>LSApplicationCategoryType</key>
+            <string>public.app-category.productivity</string>
+            <key>LSMinimumSystemVersion</key>
+            <string>12.0</string>
+            <key>NSHighResolutionCapable</key>
+            <true/>
+            <key>NSSupportsAutomaticGraphicsSwitching</key>
+            <true/>
+            <key>CFBundleDocumentTypes</key>
+            <array>
+              <dict>
+                <key>CFBundleTypeExtensions</key>
+                <array>
+                  <string>pdf</string>
+                </array>
+                <key>CFBundleTypeMIMETypes</key>
+                <array>
+                  <string>application/pdf</string>
+                </array>
+                <key>CFBundleTypeName</key>
+                <string>PDF Document</string>
+                <key>CFBundleTypeRole</key>
+                <string>Editor</string>
+                <key>LSItemContentTypes</key>
+                <array>
+                  <string>com.adobe.pdf</string>
+                </array>
+              </dict>
+            </array>
+          </dict>
+          </plist>
+          EOF
+
+          plutil -lint "$APP/Contents/Info.plist"
+          codesign --force --deep --sign - "$APP"
+          codesign --verify --deep --strict "$APP"
+
+      - name: Create Universal DMG, CLI tarball, and SHA256 checksums
+        run: |
+          set -euo pipefail
+          rm -rf dist/dmg-stage dist/cli-stage
+          mkdir -p dist/dmg-stage dist/cli-stage/inkmark-pdf-macos-universal
+          cp -R "dist/InkMark PDF.app" dist/dmg-stage/
+          ln -s /Applications dist/dmg-stage/Applications
+
+          hdiutil create \
+            -volname "InkMark PDF" \
+            -srcfolder dist/dmg-stage \
+            -ov \
+            -format UDZO \
+            dist/InkMark-PDF-macos-universal.dmg
+
+          cp dist/universal/inkmark-pdf dist/cli-stage/inkmark-pdf-macos-universal/pdftools
+          tar -czf dist/pdftools-cli-macos-universal.tar.gz -C dist/cli-stage inkmark-pdf-macos-universal
+
+          (
+            cd dist
+            shasum -a 256 InkMark-PDF-macos-universal.dmg pdftools-cli-macos-universal.tar.gz > SHA256SUMS-macos.txt
+          )
+          ls -lh dist/InkMark-PDF-macos-universal.dmg dist/pdftools-cli-macos-universal.tar.gz dist/SHA256SUMS-macos.txt
+          cat dist/SHA256SUMS-macos.txt
+
+      - name: Upload macOS build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: InkMark-PDF-macos-universal
+          path: |
+            dist/InkMark-PDF-macos-universal.dmg
+            dist/pdftools-cli-macos-universal.tar.gz
+            dist/SHA256SUMS-macos.txt
+
+      - name: Publish macOS assets to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_release)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || inputs.release_tag || 'v0.1.0' }}
+          files: |
+            dist/InkMark-PDF-macos-universal.dmg
+            dist/pdftools-cli-macos-universal.tar.gz
+            dist/SHA256SUMS-macos.txt

@@ -24,6 +24,7 @@ wheels/
 # Virtual environments
 .venv/
 venv/
+legacy-python/venv/
 ENV/
 env/
 
@@ -44,6 +45,16 @@ Thumbs.db
 .env
 .env.*
 .pdftools-cli.json
+.pdftools-cli-ui.json
 .pdftocwriter.json
 *secret*.json
 *apikey*
+
+# Rust
+/target/
+
+# Android
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties

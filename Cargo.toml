@@ -1,0 +1,23 @@
+[workspace]
+members = ["crates/pdftools-core", "crates/pdftools-app", "crates/pdftools-android"]
+default-members = ["crates/pdftools-core", "crates/pdftools-app"]
+resolver = "2"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[profile.release.package.image]
+opt-level = 3
+
+[profile.release.package.zune-jpeg]
+opt-level = 3
+
+[profile.release.package.fast_image_resize]
+opt-level = 3
+
+[profile.release.package.fax]
+opt-level = 3

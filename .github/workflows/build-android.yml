@@ -1,0 +1,151 @@
+name: Build InkMark PDF (Android APK + Rust JNI)
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_release:
+        description: "Also build unsigned release APK"
+        required: false
+        default: false
+        type: boolean
+      release_tag:
+        description: "GitHub Release tag name (used when publish_release is true)"
+        required: false
+        default: "v0.1.0"
+        type: string
+      publish_release:
+        description: "Attach APK to GitHub Release"
+        required: false
+        default: false
+        type: boolean
+  push:
+    tags:
+      - "v*"
+    branches:
+      - main
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "crates/pdftools-core/**"
+      - "crates/pdftools-android/**"
+      - "android/**"
+      - ".github/workflows/build-android.yml"
+  pull_request:
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "crates/pdftools-core/**"
+      - "crates/pdftools-android/**"
+      - "android/**"
+      - ".github/workflows/build-android.yml"
+
+permissions:
+  contents: write
+
+jobs:
+  build-android:
+    runs-on: ubuntu-latest
+
+    env:
+      CARGO_TERM_COLOR: always
+      ANDROID_NDK_VERSION: "27.2.12479018"
+      ANDROID_MIN_SDK: "26"
+      ANDROID_PLATFORM: "platforms;android-37.0"
+      ANDROID_BUILD_TOOLS: "build-tools;36.0.0"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 25 (for Gradle 9.6.0 / AGP 9.5.0)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "25"
+
+      - name: Install Android SDK platform 37.0, build-tools, and NDK
+        run: |
+          set -euo pipefail
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKMANAGER" --licenses >/dev/null || true
+          "$SDKMANAGER" \
+            "platform-tools" \
+            "${ANDROID_BUILD_TOOLS}" \
+            "ndk;${ANDROID_NDK_VERSION}"
+          "$SDKMANAGER" "${ANDROID_PLATFORM}" || "$SDKMANAGER" "platforms;android-37"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/${ANDROID_NDK_VERSION}" >> "$GITHUB_ENV"
+
+      - name: Install Rust toolchain and Android targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,x86_64-linux-android
+          components: clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk --locked
+
+      - name: Clippy and host unit tests for core and JNI bridge
+        run: |
+          cargo clippy -p pdftools-core -p pdftools-android --all-targets -- -D warnings
+          cargo test -p pdftools-core -p pdftools-android
+
+      - name: Compile Rust JNI libraries (arm64-v8a + x86_64)
+        run: |
+          set -euo pipefail
+          mkdir -p android/app/src/main/jniLibs
+          cargo ndk \
+            -t arm64-v8a \
+            -t x86_64 \
+            -p "${ANDROID_MIN_SDK}" \
+            -o android/app/src/main/jniLibs \
+            build --release -p pdftools-android
+          ls -lh \
+            android/app/src/main/jniLibs/arm64-v8a/libpdftools_android.so \
+            android/app/src/main/jniLibs/x86_64/libpdftools_android.so
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Run Android unit tests and build APK
+        working-directory: android
+        run: |
+          set -euo pipefail
+          chmod +x gradlew
+          ./gradlew testDebugUnitTest assembleDebug --stacktrace
+          mkdir -p ../dist
+          cp app/build/outputs/apk/debug/app-debug.apk ../dist/inkmark-pdf-android.apk
+          if [ "${{ startsWith(github.ref, 'refs/tags/v') || inputs.build_release == true }}" = "true" ]; then
+            ./gradlew assembleRelease --stacktrace
+            cp app/build/outputs/apk/release/app-release-unsigned.apk ../dist/inkmark-pdf-android-release-unsigned.apk
+          fi
+
+      - name: Verify embedded JNI libraries in APK and compute SHA256
+        run: |
+          set -euo pipefail
+          unzip -l dist/inkmark-pdf-android.apk | grep -E "lib/(arm64-v8a|x86_64)/libpdftools_android\.so"
+          (
+            cd dist
+            sha256sum inkmark-pdf-android*.apk > SHA256SUMS-android.txt
+          )
+          ls -lh dist/
+          cat dist/SHA256SUMS-android.txt
+
+      - name: Upload Android APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: inkmark-pdf-android
+          path: |
+            dist/inkmark-pdf-android*.apk
+            dist/SHA256SUMS-android.txt
+
+      - name: Publish Android APK to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_release)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || inputs.release_tag || 'v0.1.0' }}
+          files: |
+            dist/inkmark-pdf-android*.apk
+            dist/SHA256SUMS-android.txt

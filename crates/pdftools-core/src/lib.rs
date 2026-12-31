@@ -1,0 +1,14 @@
+pub mod config;
+pub mod llm;
+pub mod models;
+pub mod ocr;
+pub mod offset_verifier;
+pub mod pdf_io;
+pub mod pdf_lazy;
+pub mod service;
+pub mod toc_parser;
+#[cfg(target_os = "macos")]
+pub(crate) mod macos_pdf_render;
+#[cfg(target_os = "windows")]
+pub(crate) mod win_pdf_render;
+pub mod zotero;

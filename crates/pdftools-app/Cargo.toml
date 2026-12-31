@@ -1,0 +1,16 @@
+[package]
+name = "pdftools"
+version = "0.1.0"
+edition = "2021"
+description = "Standalone cross-platform Rust CLI + minimalist egui GUI for pdftools"
+
+[[bin]]
+name = "pdftools"
+path = "src/main.rs"
+
+[dependencies]
+pdftools-core = { path = "../pdftools-core" }
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+rfd = "0.15"
+serde_json = "1"

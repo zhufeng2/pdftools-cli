@@ -1,0 +1,18 @@
+[package]
+name = "pdftools-android"
+version = "0.1.0"
+edition = "2021"
+description = "Android JNI bridge for pdftools-core (InkMark PDF)"
+
+[lib]
+name = "pdftools_android"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+pdftools-core = { path = "../pdftools-core" }
+jni = "0.21"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+lopdf = { version = "0.35", default-features = false, features = ["nom_parser"] }

@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Document page -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M34,26 L62,26 L74,38 L74,80 C74,82.2 72.2,84 70,84 L38,84 C35.8,84 34,82.2 34,80 Z" />
+    <!-- Folded corner -->
+    <path
+        android:fillColor="#D6EAFF"
+        android:pathData="M62,26 L74,38 L64,38 C62.9,38 62,37.1 62,36 Z" />
+    <!-- Bookmark ribbon in sky blue -->
+    <path
+        android:fillColor="#A5D1FF"
+        android:pathData="M43,26 L55,26 L55,54 L49,49 L43,54 Z" />
+    <!-- Outline lines -->
+    <path
+        android:fillColor="#0B2545"
+        android:pathData="M42,61 L66,61 L66,64 L42,64 Z" />
+    <path
+        android:fillColor="#2D5B8F"
+        android:pathData="M46,68 L66,68 L66,71 L46,71 Z" />
+    <path
+        android:fillColor="#2D5B8F"
+        android:pathData="M46,75 L61,75 L61,78 L46,78 Z" />
+</vector>
