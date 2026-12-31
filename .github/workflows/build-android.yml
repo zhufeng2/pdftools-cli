@@ -85,28 +85,44 @@ jobs:
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
 
-      - name: Install cargo-ndk
-        run: cargo install cargo-ndk --locked
-
       - name: Clippy and host unit tests for core and JNI bridge
         run: |
           cargo clippy -p pdftools-core -p pdftools-android --all-targets -- -D warnings
           cargo test -p pdftools-core -p pdftools-android
 
       - name: Compile Rust JNI libraries (arm64-v8a + x86_64)
-        working-directory: crates/pdftools-android
         run: |
           set -euo pipefail
-          mkdir -p ../../android/app/src/main/jniLibs
-          cargo ndk \
-            -t arm64-v8a \
-            -t x86_64 \
-            -p "${ANDROID_MIN_SDK}" \
-            -o ../../android/app/src/main/jniLibs \
-            build --release
+          NDK_DIR="${ANDROID_NDK_HOME:-}"
+          if [ ! -d "$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin" ]; then
+            NDK_DIR="$(ls -1d "$ANDROID_HOME"/ndk/* 2>/dev/null | sort -V | tail -n 1)"
+          fi
+          TOOLCHAIN="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          echo "Using Android NDK toolchain: $TOOLCHAIN"
+          test -x "$TOOLCHAIN/aarch64-linux-android${ANDROID_MIN_SDK}-clang"
+          test -x "$TOOLCHAIN/x86_64-linux-android${ANDROID_MIN_SDK}-clang"
+
+          export CC_aarch64_linux_android="$TOOLCHAIN/aarch64-linux-android${ANDROID_MIN_SDK}-clang"
+          export CXX_aarch64_linux_android="$TOOLCHAIN/aarch64-linux-android${ANDROID_MIN_SDK}-clang++"
+          export AR_aarch64_linux_android="$TOOLCHAIN/llvm-ar"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CC_aarch64_linux_android"
+
+          export CC_x86_64_linux_android="$TOOLCHAIN/x86_64-linux-android${ANDROID_MIN_SDK}-clang"
+          export CXX_x86_64_linux_android="$TOOLCHAIN/x86_64-linux-android${ANDROID_MIN_SDK}-clang++"
+          export AR_x86_64_linux_android="$TOOLCHAIN/llvm-ar"
+          export CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER="$CC_x86_64_linux_android"
+
+          export RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384"
+
+          cargo build --release -p pdftools-android --target aarch64-linux-android
+          cargo build --release -p pdftools-android --target x86_64-linux-android
+
+          mkdir -p android/app/src/main/jniLibs/arm64-v8a android/app/src/main/jniLibs/x86_64
+          cp target/aarch64-linux-android/release/libpdftools_android.so android/app/src/main/jniLibs/arm64-v8a/
+          cp target/x86_64-linux-android/release/libpdftools_android.so android/app/src/main/jniLibs/x86_64/
           ls -lh \
-            ../../android/app/src/main/jniLibs/arm64-v8a/libpdftools_android.so \
-            ../../android/app/src/main/jniLibs/x86_64/libpdftools_android.so
+            android/app/src/main/jniLibs/arm64-v8a/libpdftools_android.so \
+            android/app/src/main/jniLibs/x86_64/libpdftools_android.so
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
