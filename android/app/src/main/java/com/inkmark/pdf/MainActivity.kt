@@ -5,48 +5,27 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.FormatListBulleted
-import androidx.compose.material.icons.rounded.Bolt
-import androidx.compose.material.icons.rounded.Upload
-import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
-import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.inkmark.pdf.model.AppDestination
 import com.inkmark.pdf.model.AppTab
@@ -59,7 +38,6 @@ import com.inkmark.pdf.ui.screens.RecognizingOverlay
 import com.inkmark.pdf.ui.screens.SettingsScreen
 import com.inkmark.pdf.ui.screens.SplitScreen
 import com.inkmark.pdf.ui.theme.InkMarkPdfTheme
-import com.inkmark.pdf.ui.theme.InkMarkTheme
 
 class MainActivity : ComponentActivity() {
     private val viewModel: InkMarkViewModel by viewModels()
@@ -158,23 +136,28 @@ private fun InkMarkAppRoot(viewModel: InkMarkViewModel) {
 
     val pdfMime = remember { arrayOf("application/pdf") }
 
+    val canNavigateBack = state.recognition.active ||
+        state.destination != AppDestination.MAIN ||
+        state.activeTab != AppTab.IMPORT
+
+    BackHandler(enabled = canNavigateBack) {
+        when {
+            state.recognition.active -> viewModel.cancelRecognition()
+            state.destination != AppDestination.MAIN -> viewModel.backToMain()
+            state.activeTab != AppTab.IMPORT -> viewModel.selectTab(AppTab.IMPORT)
+        }
+    }
+
     Box(
         modifier = Modifier
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background)
             .statusBarsPadding()
+            .navigationBarsPadding()
     ) {
         Scaffold(
             containerColor = MaterialTheme.colorScheme.background,
-            snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
-            bottomBar = {
-                if (state.destination == AppDestination.MAIN) {
-                    InkBottomNavBar(
-                        activeTab = state.activeTab,
-                        onSelectTab = viewModel::selectTab
-                    )
-                }
-            }
+            snackbarHost = { SnackbarHost(hostState = snackbarHostState) }
         ) { innerPadding ->
             Box(
                 modifier = Modifier
@@ -219,11 +202,14 @@ private fun InkMarkAppRoot(viewModel: InkMarkViewModel) {
                         AppTab.IMPORT -> ImportScreen(
                             settings = state.settings,
                             recentItems = state.recentItems,
+                            activeSessionName = state.session?.displayName,
+                            batchCount = state.batchItems.size,
                             onPickSinglePdf = { pickSingleLauncher.launch(pdfMime) },
                             onPickBatchPdfs = { pickBatchLauncher.launch(pdfMime) },
                             onOpenSettings = { viewModel.openDestination(AppDestination.SETTINGS) },
                             onOpenSplit = { viewModel.openDestination(AppDestination.SPLIT) },
                             onOpenAudit = { viewModel.openDestination(AppDestination.AUDIT) },
+                            onResumeCompare = { viewModel.selectTab(AppTab.COMPARE) },
                             onOpenBatchTab = { viewModel.selectTab(AppTab.BATCH) },
                             onToggleLlm = viewModel::toggleLlmEnabled,
                             onOpenRecent = viewModel::openRecentItem
@@ -267,6 +253,7 @@ private fun InkMarkAppRoot(viewModel: InkMarkViewModel) {
                             successCount = state.batchSuccessCount,
                             totalBookmarks = state.batchTotalBookmarks,
                             showStatsTab = state.batchTabStats,
+                            onBack = { viewModel.selectTab(AppTab.IMPORT) },
                             onSetShowStats = viewModel::setBatchTabStats,
                             onAddFiles = { pickBatchLauncher.launch(pdfMime) },
                             onOpenSettings = { viewModel.openDestination(AppDestination.SETTINGS) },
@@ -286,68 +273,5 @@ private fun InkMarkAppRoot(viewModel: InkMarkViewModel) {
             onCancel = viewModel::cancelRecognition,
             onCompare = viewModel::openCompareFromRecognition
         )
-    }
-}
-
-@Composable
-private fun InkBottomNavBar(
-    activeTab: AppTab,
-    onSelectTab: (AppTab) -> Unit
-) {
-    val ext = InkMarkTheme.extended
-    val scheme = MaterialTheme.colorScheme
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .background(ext.cardSurface)
-            .navigationBarsPadding()
-    ) {
-        HorizontalDivider(thickness = 1.dp, color = ext.border)
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(64.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceAround
-        ) {
-            AppTab.entries.forEach { tab ->
-                val selected = tab == activeTab
-                val icon = when (tab) {
-                    AppTab.IMPORT -> Icons.Rounded.Upload
-                    AppTab.COMPARE -> Icons.AutoMirrored.Rounded.FormatListBulleted
-                    AppTab.BATCH -> Icons.Rounded.Bolt
-                }
-                Column(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(12.dp))
-                        .clickable { onSelectTab(tab) }
-                        .padding(horizontal = 12.dp, vertical = 4.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(3.dp)
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .width(56.dp)
-                            .height(30.dp)
-                            .clip(RoundedCornerShape(999.dp))
-                            .background(if (selected) scheme.secondaryContainer else Color.Transparent),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(
-                            imageVector = icon,
-                            contentDescription = tab.label,
-                            tint = if (selected) scheme.onSecondaryContainer else scheme.onSurfaceVariant,
-                            modifier = Modifier.size(19.dp)
-                        )
-                    }
-                    Text(
-                        text = tab.label,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = if (selected) scheme.onSecondaryContainer else scheme.onSurfaceVariant
-                    )
-                }
-            }
-        }
     }
 }

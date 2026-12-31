@@ -38,10 +38,6 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -59,7 +55,6 @@ import com.inkmark.pdf.ui.components.InkIconCircleBadge
 import com.inkmark.pdf.ui.components.InkOutlinePillButton
 import com.inkmark.pdf.ui.components.InkPillBadge
 import com.inkmark.pdf.ui.components.InkPrimaryPillButton
-import com.inkmark.pdf.ui.components.InkSegmentedBar
 import com.inkmark.pdf.ui.components.InkSelectableChip
 import com.inkmark.pdf.ui.components.InkTopBarShell
 import com.inkmark.pdf.ui.components.PillTone
@@ -70,18 +65,20 @@ import com.inkmark.pdf.ui.theme.InkMarkTheme
 fun ImportScreen(
     settings: AppSettings,
     recentItems: List<RecentItem>,
+    activeSessionName: String?,
+    batchCount: Int,
     onPickSinglePdf: () -> Unit,
     onPickBatchPdfs: () -> Unit,
     onOpenSettings: () -> Unit,
     onOpenSplit: () -> Unit,
     onOpenAudit: () -> Unit,
+    onResumeCompare: () -> Unit,
     onOpenBatchTab: () -> Unit,
     onToggleLlm: (Boolean) -> Unit,
     onOpenRecent: (RecentItem) -> Unit
 ) {
     val ext = InkMarkTheme.extended
     val scheme = MaterialTheme.colorScheme
-    var modeIndex by rememberSaveable { mutableIntStateOf(0) }
 
     Column(
         modifier = Modifier
@@ -125,17 +122,76 @@ fun ImportScreen(
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
-            InkSegmentedBar(
-                options = listOf(
-                    "单本" to Icons.Rounded.Description,
-                    "批量" to Icons.Rounded.Bolt
-                ),
-                selectedIndex = modeIndex,
-                onSelect = { idx ->
-                    modeIndex = idx
-                    if (idx == 1) onOpenBatchTab()
+            if (activeSessionName != null || batchCount > 0) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    if (activeSessionName != null) {
+                        InkCard(
+                            modifier = Modifier.weight(1f),
+                            lowSurface = true
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable(onClick = onResumeCompare)
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Description,
+                                    contentDescription = null,
+                                    tint = scheme.primary,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Text(
+                                    text = activeSessionName,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = scheme.onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                                    contentDescription = null,
+                                    tint = scheme.onSurfaceVariant,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                        }
+                    }
+                    if (batchCount > 0) {
+                        InkCard(
+                            lowSurface = true
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .clickable(onClick = onOpenBatchTab)
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Bolt,
+                                    contentDescription = null,
+                                    tint = scheme.primary,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Text(
+                                    text = "批量 $batchCount",
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = scheme.onSurface
+                                )
+                            }
+                        }
+                    }
                 }
-            )
+            }
 
             // Dashed drop/pick card
             Box(

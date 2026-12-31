@@ -283,6 +283,10 @@ class InkMarkViewModel(application: Application) : AndroidViewModel(application)
             )
             renderPage(session.localPath, session.currentPreviewPage)
             auto.note?.let { showToast(it) }
+            delay(450)
+            if (_uiState.value.recognition.active) {
+                openCompareFromRecognition()
+            }
         }
     }
 

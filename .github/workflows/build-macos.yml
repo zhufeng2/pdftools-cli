@@ -37,7 +37,7 @@ permissions:
 
 jobs:
   build-macos-universal:
-    runs-on: macos-14
+    runs-on: macos-latest
 
     env:
       CARGO_TERM_COLOR: always

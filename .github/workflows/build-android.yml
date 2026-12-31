@@ -58,7 +58,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Set up JDK 25 (for Gradle 9.6.0 / AGP 9.5.0)
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "25"
@@ -74,6 +74,7 @@ jobs:
             "ndk;${ANDROID_NDK_VERSION}"
           "$SDKMANAGER" "${ANDROID_PLATFORM}" || "$SDKMANAGER" "platforms;android-37"
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/${ANDROID_NDK_VERSION}" >> "$GITHUB_ENV"
+          echo "NDK_HOME=$ANDROID_HOME/ndk/${ANDROID_NDK_VERSION}" >> "$GITHUB_ENV"
 
       - name: Install Rust toolchain and Android targets
         uses: dtolnay/rust-toolchain@stable
@@ -93,18 +94,19 @@ jobs:
           cargo test -p pdftools-core -p pdftools-android
 
       - name: Compile Rust JNI libraries (arm64-v8a + x86_64)
+        working-directory: crates/pdftools-android
         run: |
           set -euo pipefail
-          mkdir -p android/app/src/main/jniLibs
+          mkdir -p ../../android/app/src/main/jniLibs
           cargo ndk \
             -t arm64-v8a \
             -t x86_64 \
             -p "${ANDROID_MIN_SDK}" \
-            -o android/app/src/main/jniLibs \
-            build --release -p pdftools-android
+            -o ../../android/app/src/main/jniLibs \
+            build --release
           ls -lh \
-            android/app/src/main/jniLibs/arm64-v8a/libpdftools_android.so \
-            android/app/src/main/jniLibs/x86_64/libpdftools_android.so
+            ../../android/app/src/main/jniLibs/arm64-v8a/libpdftools_android.so \
+            ../../android/app/src/main/jniLibs/x86_64/libpdftools_android.so
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4

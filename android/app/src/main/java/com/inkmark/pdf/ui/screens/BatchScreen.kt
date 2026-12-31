@@ -16,6 +16,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.FormatListBulleted
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.BarChart
@@ -62,6 +63,7 @@ fun BatchScreen(
     successCount: Int,
     totalBookmarks: Int,
     showStatsTab: Boolean,
+    onBack: () -> Unit,
     onSetShowStats: (Boolean) -> Unit,
     onAddFiles: () -> Unit,
     onOpenSettings: () -> Unit,
@@ -94,12 +96,24 @@ fun BatchScreen(
     ) {
         InkTopBarShell(
             leading = {
-                Text(
-                    text = "批量",
-                    fontSize = 17.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = scheme.onBackground
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    IconButton(onClick = onBack) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                            contentDescription = "返回",
+                            tint = scheme.onSurfaceVariant
+                        )
+                    }
+                    Text(
+                        text = "批量",
+                        fontSize = 17.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = scheme.onBackground
+                    )
+                }
             },
             trailing = {
                 IconButton(onClick = onAddFiles) {
