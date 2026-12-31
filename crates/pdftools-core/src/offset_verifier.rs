@@ -1382,12 +1382,14 @@ mod tests {
         ]));
         doc.trailer.set("Root", Object::Reference(catalog_id));
 
+        static TEST_PDF_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = TEST_PDF_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
         let path = std::env::temp_dir().join(format!(
-            "pdftools_ov_test_{}_{nanos}.pdf",
+            "pdftools_ov_test_{}_{seq}_{nanos}.pdf",
             std::process::id()
         ));
         doc.save(&path).expect("save temp pdf");

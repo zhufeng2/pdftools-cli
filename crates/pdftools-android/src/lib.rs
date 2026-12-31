@@ -543,12 +543,14 @@ mod tests {
     use lopdf::{Dictionary, Document, Object, Stream, StringFormat};
 
     fn make_temp_dir(label: &str) -> PathBuf {
+        static TEST_DIR_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = TEST_DIR_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
         let dir = std::env::temp_dir().join(format!(
-            "pdftools_android_{label}_{}_{nanos}",
+            "pdftools_android_{label}_{}_{seq}_{nanos}",
             std::process::id()
         ));
         std::fs::create_dir_all(&dir).expect("create temp test dir");
