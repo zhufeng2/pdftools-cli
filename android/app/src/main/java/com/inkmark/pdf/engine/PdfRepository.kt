@@ -5,6 +5,8 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.pdf.PdfRenderer
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.ParcelFileDescriptor
 import android.provider.OpenableColumns
@@ -33,6 +35,7 @@ data class CachedPdfFile(
 )
 
 data class AutoRunResult(
+    val status: String = "dry_run",
     val totalPages: Int,
     val isScanned: Boolean,
     val offset: Int,
@@ -53,6 +56,14 @@ class PdfRepository(private val context: Context) {
 
     val isNativeEngineAvailable: Boolean
         get() = NativePdfBridge.isNativeLoaded
+
+    fun isWifiConnected(): Boolean {
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            ?: return false
+        val active = cm.activeNetwork ?: return false
+        val caps = cm.getNetworkCapabilities(active) ?: return false
+        return caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+    }
 
     fun loadSettings(): AppSettings {
         val loaded = AppSettings(
@@ -124,11 +135,37 @@ class PdfRepository(private val context: Context) {
             val hash = uri.toString().hashCode().toUInt().toString(16)
             val destFile = File(workCacheDir, "${hash}_$finalName")
 
-            context.contentResolver.openInputStream(uri)?.use { input ->
-                destFile.outputStream().use { output ->
-                    input.copyTo(output)
+            val tempFile = File.createTempFile("import_", ".pdf.tmp", workCacheDir)
+            try {
+                context.contentResolver.openInputStream(uri)?.use { input ->
+                    tempFile.outputStream().use { output ->
+                        input.copyTo(output)
+                    }
+                } ?: error("无法读取所选 PDF")
+
+                if (tempFile.length() <= 0L) {
+                    error("所选 PDF 内容为空")
                 }
-            } ?: error("无法读取所选 PDF")
+
+                try {
+                    java.nio.file.Files.move(
+                        tempFile.toPath(),
+                        destFile.toPath(),
+                        java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                        java.nio.file.StandardCopyOption.ATOMIC_MOVE
+                    )
+                } catch (_: java.nio.file.AtomicMoveNotSupportedException) {
+                    java.nio.file.Files.move(
+                        tempFile.toPath(),
+                        destFile.toPath(),
+                        java.nio.file.StandardCopyOption.REPLACE_EXISTING
+                    )
+                }
+            } finally {
+                if (tempFile.exists()) {
+                    tempFile.delete()
+                }
+            }
 
             val pages = getPageCountWithRenderer(destFile.absolutePath)
             CachedPdfFile(
@@ -146,11 +183,11 @@ class PdfRepository(private val context: Context) {
             runCatching {
                 val src = File(sourcePath)
                 require(src.exists()) { "导出源文件不存在" }
-                context.contentResolver.openOutputStream(targetUri, "wt")?.use { output ->
-                    src.inputStream().use { input ->
+                src.inputStream().use { input ->
+                    context.contentResolver.openOutputStream(targetUri, "wt")?.use { output ->
                         input.copyTo(output)
-                    }
-                } ?: error("无法写入目标文件")
+                    } ?: error("无法写入目标文件")
+                }
                 Unit
             }
         }
@@ -217,8 +254,12 @@ class PdfRepository(private val context: Context) {
         displayName: String,
         settings: AppSettings,
         dryRun: Boolean,
-        writeOutput: Boolean = false
+        writeOutput: Boolean = false,
+        force: Boolean = false
     ): Result<AutoRunResult> = withContext(Dispatchers.IO) {
+        val wifiBlockedLlm = settings.effectiveLlmMode != "off" && settings.wifiOnly && !isWifiConnected()
+        val effectiveLlmMode = if (wifiBlockedLlm) "off" else settings.effectiveLlmMode
+
         val totalRendererPages = getPageCountWithRenderer(localPath)
         val outFile = if (writeOutput) {
             File(outputCacheDir, "out_${System.currentTimeMillis()}_${File(localPath).name}")
@@ -229,9 +270,9 @@ class PdfRepository(private val context: Context) {
         if (NativePdfBridge.isNativeLoaded) {
             val opts = JSONObject().apply {
                 put("dry_run", dryRun)
-                put("force", !dryRun)
+                put("force", force)
                 put("write_page_labels", settings.writePageLabels)
-                put("llm_mode", settings.effectiveLlmMode)
+                put("llm_mode", effectiveLlmMode)
                 put("llm_provider", settings.provider)
                 put("llm_model", settings.model)
                 put("config_dir", configDir.absolutePath)
@@ -248,6 +289,7 @@ class PdfRepository(private val context: Context) {
             val res = NativePdfBridge.auto(localPath, opts.toString())
             if (res.isSuccess) {
                 val data = res.getOrThrow()
+                val status = data.optString("status", if (dryRun) "dry_run" else "unknown")
                 val total = data.optInt("total_pages", totalRendererPages).coerceAtLeast(1)
                 val isScanned = data.optBoolean("is_scanned", false)
                 val offset = data.optJSONObject("offset")?.optInt("offset", 0) ?: 0
@@ -266,11 +308,17 @@ class PdfRepository(private val context: Context) {
                     source.contains("ocr", ignoreCase = true) -> "OCR"
                     else -> "规则"
                 }
-                val written = data.optJSONObject("write")?.optString("output_path")
-                    ?.takeIf { it.isNotBlank() }
+                val written = if (status == "written") {
+                    data.optJSONObject("write")?.optString("output_path")
+                        ?.takeIf { it.isNotBlank() && File(it).isFile }
+                } else {
+                    null
+                }
                 val romanStart = if (data.isNull("roman_start_page")) null else data.optInt("roman_start_page")
+                val wifiNote = if (wifiBlockedLlm) "仅 Wi-Fi：非 Wi-Fi 已跳过远程 LLM，使用本地识别" else null
                 return@withContext Result.success(
                     AutoRunResult(
+                        status = status,
                         totalPages = total,
                         isScanned = isScanned,
                         offset = offset,
@@ -278,15 +326,28 @@ class PdfRepository(private val context: Context) {
                         nodes = nodes,
                         engineTag = engineTag,
                         writtenPath = written,
-                        romanStartPage = romanStart
+                        romanStartPage = romanStart,
+                        note = wifiNote
                     )
                 )
             } else {
-                return@withContext Result.failure(res.exceptionOrNull() ?: IllegalStateException("识别失败"))
+                val baseErr = res.exceptionOrNull()?.message ?: "识别失败"
+                val errMsg = if (wifiBlockedLlm) {
+                    "$baseErr（已开启「仅 Wi-Fi」，非 Wi-Fi 网络已跳过远程 LLM）"
+                } else {
+                    baseErr
+                }
+                return@withContext Result.failure(IllegalStateException(errMsg))
             }
         }
 
-        // Local preview fallback when libpdftools_android.so is not yet packaged in APK
+        // Preview mode (native libpdftools_android.so not loaded): forbid real writes/exports
+        if (writeOutput || !dryRun) {
+            return@withContext Result.failure(
+                IllegalStateException("当前为预览模式（未加载 Rust 原生引擎），已禁用真实写入与批量导出")
+            )
+        }
+
         val total = totalRendererPages.coerceAtLeast(1)
         val fallbackOffset = settings.defaultOffset
         val sampleCount = total.coerceAtMost(6)
@@ -302,21 +363,16 @@ class PdfRepository(private val context: Context) {
                 pdfEnd = (p + step - 1).coerceIn(p, total)
             )
         }
-        val writtenPath = if (outFile != null) {
-            File(localPath).copyTo(outFile, overwrite = true)
-            outFile.absolutePath
-        } else {
-            null
-        }
         Result.success(
             AutoRunResult(
+                status = "preview_only",
                 totalPages = total,
                 isScanned = false,
                 offset = fallbackOffset,
                 tocPages = 1 to total.coerceAtMost(6),
                 nodes = OutlineLogic.recomputeNodes(nodes, fallbackOffset, total),
-                engineTag = "规则",
-                writtenPath = writtenPath,
+                engineTag = "预览",
+                writtenPath = null,
                 romanStartPage = null,
                 note = "预览模式（未内置 Rust .so）"
             )
@@ -331,45 +387,42 @@ class PdfRepository(private val context: Context) {
         writePageLabels: Boolean,
         romanStartPage: Int?
     ): Result<String> = withContext(Dispatchers.IO) {
+        if (!NativePdfBridge.isNativeLoaded) {
+            return@withContext Result.failure(
+                IllegalStateException("当前为预览模式（未加载 Rust 原生引擎），无法写入 PDF 书签")
+            )
+        }
         val safeName = displayName
             .replace(Regex("[^\\w\\u4E00-\\u9FFF.-]"), "_")
             .removeSuffix(".pdf")
             .ifBlank { "inkmark" }
         val outFile = File(outputCacheDir, "${safeName}_toc_${System.currentTimeMillis()}.pdf")
 
-        if (NativePdfBridge.isNativeLoaded) {
-            val arr = JSONArray()
-            for (node in nodes) {
-                arr.put(
-                    JSONObject().apply {
-                        put("level", node.level)
-                        put("title", node.title)
-                        if (node.bookPage != null) put("book_page", node.bookPage)
-                        put("pdf_page", node.pdfPage)
-                        put("pdf_end", node.pdfEnd)
-                        put("is_absolute", node.isAbsolute)
-                        put("is_roman", node.isRoman)
-                        put("roman_label", node.romanLabel)
-                    }
-                )
-            }
-            val res = NativePdfBridge.writeNodes(
-                path = localPath,
-                outputPath = outFile.absolutePath,
-                nodesJson = arr.toString(),
-                offset = offset,
-                writePageLabels = writePageLabels,
-                romanStart = romanStartPage ?: 0
+        val arr = JSONArray()
+        for (node in nodes) {
+            arr.put(
+                JSONObject().apply {
+                    put("level", node.level)
+                    put("title", node.title)
+                    if (node.bookPage != null) put("book_page", node.bookPage)
+                    put("pdf_page", node.pdfPage)
+                    put("pdf_end", node.pdfEnd)
+                    put("is_absolute", node.isAbsolute)
+                    put("is_roman", node.isRoman)
+                    put("roman_label", node.romanLabel)
+                }
             )
-            return@withContext res.map { data ->
-                data.optString("output_path", outFile.absolutePath)
-            }
         }
-
-        // Safe copy fallback in preview mode (never mutates user original)
-        runCatching {
-            File(localPath).copyTo(outFile, overwrite = true)
-            outFile.absolutePath
+        val res = NativePdfBridge.writeNodes(
+            path = localPath,
+            outputPath = outFile.absolutePath,
+            nodesJson = arr.toString(),
+            offset = offset,
+            writePageLabels = writePageLabels,
+            romanStart = romanStartPage ?: 0
+        )
+        res.map { data ->
+            data.optString("output_path", outFile.absolutePath)
         }
     }
 
@@ -462,6 +515,11 @@ class PdfRepository(private val context: Context) {
             val t0 = System.currentTimeMillis()
             if (settings.apiKey.isBlank()) {
                 return@withContext Result.failure(IllegalStateException("未填写 API Key"))
+            }
+            if (settings.wifiOnly && !isWifiConnected()) {
+                return@withContext Result.failure(
+                    IllegalStateException("已开启「仅 Wi-Fi 联网」，当前非 Wi-Fi 网络")
+                )
             }
             if (NativePdfBridge.isNativeLoaded) {
                 val res = NativePdfBridge.testLlmConnection(

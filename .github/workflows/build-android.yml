@@ -143,7 +143,24 @@ jobs:
       - name: Verify embedded JNI libraries in APK and compute SHA256
         run: |
           set -euo pipefail
-          unzip -l dist/inkmark-pdf-android.apk | grep -E "lib/(arm64-v8a|x86_64)/libpdftools_android\.so"
+          shopt -s nullglob
+          APKS=(dist/inkmark-pdf-android*.apk)
+          if [ "${#APKS[@]}" -eq 0 ]; then
+            echo "ERROR: No built APKs found in dist/"
+            exit 1
+          fi
+          for apk in "${APKS[@]}"; do
+            echo "Verifying JNI libraries in $apk ..."
+            ENTRIES="$(unzip -Z1 "$apk")"
+            grep -Fxq "lib/arm64-v8a/libpdftools_android.so" <<< "$ENTRIES" || {
+              echo "ERROR: Missing lib/arm64-v8a/libpdftools_android.so in $apk"
+              exit 1
+            }
+            grep -Fxq "lib/x86_64/libpdftools_android.so" <<< "$ENTRIES" || {
+              echo "ERROR: Missing lib/x86_64/libpdftools_android.so in $apk"
+              exit 1
+            }
+          done
           (
             cd dist
             sha256sum inkmark-pdf-android*.apk > SHA256SUMS-android.txt

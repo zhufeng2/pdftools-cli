@@ -1,5 +1,5 @@
 use crate::config::home_dir;
-use crate::models::{LineBox, Roi, FULL_PAGE_ROI};
+use crate::models::{LineBox, OcrStatus, Roi, FULL_PAGE_ROI};
 use crate::pdf_io::{crop_roi_to_jpeg_base64, encode_image_to_jpeg_base64, PdfDoc};
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine;
@@ -8,11 +8,35 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
-pub trait OcrBackend {
+const DEFAULT_OCR_INIT_TIMEOUT_MS: u64 = 30_000;
+const DEFAULT_OCR_REQ_TIMEOUT_MS: u64 = 60_000;
+
+fn ocr_init_timeout() -> Duration {
+    let ms = std::env::var("PDFTOOLS_OCR_INIT_TIMEOUT_MS")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&v| v >= 50)
+        .unwrap_or(DEFAULT_OCR_INIT_TIMEOUT_MS);
+    Duration::from_millis(ms)
+}
+
+fn ocr_req_timeout() -> Duration {
+    let ms = std::env::var("PDFTOOLS_OCR_REQ_TIMEOUT_MS")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&v| v >= 50)
+        .unwrap_or(DEFAULT_OCR_REQ_TIMEOUT_MS);
+    Duration::from_millis(ms)
+}
+
+pub trait OcrBackend: Send + Sync {
     fn name(&self) -> &str;
     fn is_available(&self) -> bool;
+    fn prewarm(&self) {}
     fn ocr_pages(
         &self,
         doc: &PdfDoc,
@@ -20,6 +44,81 @@ pub trait OcrBackend {
         rois: &[Roi],
         fast: bool,
     ) -> Result<HashMap<usize, Vec<LineBox>>, String>;
+}
+
+/// Create the preferred platform OCR backend.
+/// - macOS: native Apple Vision (`VNRecognizeTextRequest`, zero external deps) unless
+///   `PDFTOOLS_RAPIDOCR_EXE` is explicitly overridden and valid.
+/// - Windows/Linux: `RapidOcrBackend` (lazy; no subprocess spawned unless `ocr_pages` or `prewarm` runs).
+pub fn default_ocr_backend(cancel: Option<Arc<AtomicBool>>) -> Option<Box<dyn OcrBackend>> {
+    #[cfg(target_os = "macos")]
+    {
+        if std::env::var("PDFTOOLS_RAPIDOCR_EXE")
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty())
+        {
+            let rapid = RapidOcrBackend::new_with_cancel(None, cancel.clone());
+            if rapid.is_available() {
+                return Some(Box::new(rapid));
+            }
+        }
+        Some(Box::new(
+            crate::macos_vision_ocr::AppleVisionOcrBackend::new(cancel),
+        ))
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let rapid = RapidOcrBackend::new_with_cancel(None, cancel);
+        if rapid.is_available() {
+            Some(Box::new(rapid))
+        } else {
+            None
+        }
+    }
+}
+
+pub fn describe_ocr_status() -> OcrStatus {
+    #[cfg(target_os = "macos")]
+    {
+        if std::env::var("PDFTOOLS_RAPIDOCR_EXE")
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty())
+        {
+            let rapid = RapidOcrBackend::new(None);
+            if rapid.is_available() {
+                return OcrStatus {
+                    available: true,
+                    active_backend: Some("rapidocr".to_owned()),
+                    active_mode: rapid.describe_mode(),
+                    exe_path: rapid.resolved_exe().map(|p| p.display().to_string()),
+                };
+            }
+        }
+        OcrStatus {
+            available: true,
+            active_backend: Some("apple_vision".to_owned()),
+            active_mode: Some("macos-vision:zh+en".to_owned()),
+            exe_path: Some("Vision.framework (built-in)".to_owned()),
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let ocr_backend = RapidOcrBackend::new(None);
+        let ocr_exe = ocr_backend.resolved_exe();
+        let ocr_avail = ocr_backend.is_available();
+        OcrStatus {
+            available: ocr_avail,
+            active_backend: if ocr_avail {
+                Some("rapidocr".to_owned())
+            } else {
+                None
+            },
+            active_mode: ocr_backend.describe_mode(),
+            exe_path: ocr_exe.map(|p| p.display().to_string()),
+        }
+    }
 }
 
 struct ModelPaths {
@@ -237,17 +336,82 @@ fn read_line_bytes_lossy<R: BufRead>(
     }))
 }
 
+fn spawn_stdout_reader(stdout_raw: ChildStdout) -> mpsc::Receiver<Result<Option<String>, std::io::Error>> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut reader = BufReader::new(stdout_raw);
+        let mut raw_buf = Vec::new();
+        loop {
+            match read_line_bytes_lossy(&mut reader, &mut raw_buf) {
+                Ok(Some(line)) => {
+                    if tx.send(Ok(Some(line))).is_err() {
+                        break;
+                    }
+                }
+                Ok(None) => {
+                    let _ = tx.send(Ok(None));
+                    break;
+                }
+                Err(e) => {
+                    let _ = tx.send(Err(e));
+                    break;
+                }
+            }
+        }
+    });
+    rx
+}
+
+fn recv_line_with_deadline(
+    rx: &mpsc::Receiver<Result<Option<String>, std::io::Error>>,
+    deadline: Instant,
+    cancel: Option<&AtomicBool>,
+    drop_cancel: Option<&AtomicBool>,
+    stage_label: &str,
+) -> Result<Option<String>, String> {
+    let poll_step = Duration::from_millis(80);
+    loop {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+            || drop_cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+        {
+            return Err("已取消识别".to_owned());
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(format!("OCR {stage_label}超时，已终止无响应子进程"));
+        }
+        let wait = (deadline - now).min(poll_step);
+        match rx.recv_timeout(wait) {
+            Ok(Ok(opt_line)) => return Ok(opt_line),
+            Ok(Err(e)) => return Err(format!("读取 OCR {stage_label}输出失败: {e}")),
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(None),
+        }
+    }
+}
+
 struct WorkerProc {
     child: Child,
     stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
+    stdout_rx: mpsc::Receiver<Result<Option<String>, std::io::Error>>,
     supports_batch: bool,
     supports_dyn_conc: bool,
     max_concurrency: usize,
 }
 
 impl WorkerProc {
-    fn launch(exe: &Path, models: &ModelPaths, gpu_index: i32) -> Result<Self, String> {
+    fn kill_and_reap(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+
+    fn launch(
+        exe: &Path,
+        models: &ModelPaths,
+        gpu_index: i32,
+        cancel: Option<&AtomicBool>,
+        drop_cancel: Option<&AtomicBool>,
+    ) -> Result<Self, String> {
         let logical_cpus = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4);
@@ -308,19 +472,31 @@ impl WorkerProc {
             .map_err(|e| format!("启动 OCR 引擎失败 ({}): {e}", exe.display()))?;
         let stdin = child.stdin.take().ok_or("无法打开 OCR stdin")?;
         let stdout_raw = child.stdout.take().ok_or("无法打开 OCR stdout")?;
-        let mut stdout = BufReader::new(stdout_raw);
+        let stdout_rx = spawn_stdout_reader(stdout_raw);
 
-        let mut raw_buf = Vec::new();
+        let deadline = Instant::now() + ocr_init_timeout();
         let mut supports_batch = false;
         let mut supports_dyn_conc = false;
         let mut init_log = Vec::new();
         loop {
-            let Some(line) = read_line_bytes_lossy(&mut stdout, &mut raw_buf)
-                .map_err(|e| format!("读取 OCR 初始化输出失败: {e}"))?
-            else {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!("OCR 引擎初始化失败: {}", init_log.join(" | ")));
+            let line = match recv_line_with_deadline(
+                &stdout_rx,
+                deadline,
+                cancel,
+                drop_cancel,
+                "初始化",
+            ) {
+                Ok(Some(l)) => l,
+                Ok(None) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("OCR 引擎初始化失败: {}", init_log.join(" | ")));
+                }
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(e);
+                }
             };
             if line.contains("batch=1") {
                 supports_batch = true;
@@ -340,7 +516,7 @@ impl WorkerProc {
         Ok(Self {
             child,
             stdin,
-            stdout,
+            stdout_rx,
             supports_batch,
             supports_dyn_conc,
             max_concurrency: concurrency,
@@ -361,23 +537,45 @@ impl WorkerProc {
         Some(target.clamp(1, self.max_concurrency))
     }
 
-    fn recognize_b64(&mut self, img_b64: &str, conc: Option<usize>) -> Result<Vec<Value>, String> {
+    fn recognize_b64(
+        &mut self,
+        img_b64: &str,
+        conc: Option<usize>,
+        cancel: Option<&AtomicBool>,
+        drop_cancel: Option<&AtomicBool>,
+    ) -> Result<Vec<Value>, String> {
         let req_val = if let Some(c) = conc {
             json!({ "image_base64": img_b64, "concurrency": c })
         } else {
             json!({ "image_base64": img_b64 })
         };
         let req = req_val.to_string() + "\n";
-        self.stdin
+        if let Err(e) = self
+            .stdin
             .write_all(req.as_bytes())
             .and_then(|_| self.stdin.flush())
-            .map_err(|e| format!("发送 OCR 请求失败: {e}"))?;
+        {
+            self.kill_and_reap();
+            return Err(format!("发送 OCR 请求失败: {e}"));
+        }
 
-        let mut raw_buf = Vec::new();
-        let Some(line) = read_line_bytes_lossy(&mut self.stdout, &mut raw_buf)
-            .map_err(|e| format!("读取 OCR 响应失败: {e}"))?
-        else {
-            return Err("OCR 进程意外退出".to_owned());
+        let deadline = Instant::now() + ocr_req_timeout();
+        let line = match recv_line_with_deadline(
+            &self.stdout_rx,
+            deadline,
+            cancel,
+            drop_cancel,
+            "单页识别",
+        ) {
+            Ok(Some(l)) => l,
+            Ok(None) => {
+                self.kill_and_reap();
+                return Err("OCR 进程意外退出".to_owned());
+            }
+            Err(e) => {
+                self.kill_and_reap();
+                return Err(e);
+            }
         };
         let val: Value =
             serde_json::from_str(line.trim()).map_err(|e| format!("解析 OCR JSON 失败: {e}"))?;
@@ -396,7 +594,13 @@ impl WorkerProc {
         }
     }
 
-    fn recognize_batch_b64(&mut self, imgs: &[String], fast: bool) -> Result<Vec<Vec<Value>>, String> {
+    fn recognize_batch_b64(
+        &mut self,
+        imgs: &[String],
+        fast: bool,
+        cancel: Option<&AtomicBool>,
+        drop_cancel: Option<&AtomicBool>,
+    ) -> Result<Vec<Vec<Value>>, String> {
         if imgs.is_empty() {
             return Ok(Vec::new());
         }
@@ -404,7 +608,7 @@ impl WorkerProc {
         if imgs.len() == 1 || !self.supports_batch {
             let mut out = Vec::with_capacity(imgs.len());
             for b64 in imgs {
-                out.push(self.recognize_b64(b64, conc)?);
+                out.push(self.recognize_b64(b64, conc, cancel, drop_cancel)?);
             }
             return Ok(out);
         }
@@ -415,16 +619,35 @@ impl WorkerProc {
             json!({ "batch": batch_items })
         };
         let req = req_val.to_string() + "\n";
-        self.stdin
+        if let Err(e) = self
+            .stdin
             .write_all(req.as_bytes())
             .and_then(|_| self.stdin.flush())
-            .map_err(|e| format!("发送 OCR batch 请求失败: {e}"))?;
+        {
+            self.kill_and_reap();
+            return Err(format!("发送 OCR batch 请求失败: {e}"));
+        }
 
-        let mut raw_buf = Vec::new();
-        let Some(line) = read_line_bytes_lossy(&mut self.stdout, &mut raw_buf)
-            .map_err(|e| format!("读取 OCR batch 响应失败: {e}"))?
-        else {
-            return Err("OCR 进程在 batch 识别中退出".to_owned());
+        let per_batch_timeout = ocr_req_timeout()
+            .saturating_mul((imgs.len() as u32).clamp(1, 4))
+            .min(Duration::from_secs(180));
+        let deadline = Instant::now() + per_batch_timeout;
+        let line = match recv_line_with_deadline(
+            &self.stdout_rx,
+            deadline,
+            cancel,
+            drop_cancel,
+            "批量识别",
+        ) {
+            Ok(Some(l)) => l,
+            Ok(None) => {
+                self.kill_and_reap();
+                return Err("OCR 进程在 batch 识别中退出".to_owned());
+            }
+            Err(e) => {
+                self.kill_and_reap();
+                return Err(e);
+            }
         };
         let val: Value = serde_json::from_str(line.trim())
             .map_err(|e| format!("解析 OCR batch JSON 失败: {e}"))?;
@@ -457,8 +680,7 @@ impl WorkerProc {
 
 impl Drop for WorkerProc {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.kill_and_reap();
     }
 }
 
@@ -531,7 +753,11 @@ fn data_to_line_boxes(
     out
 }
 
-fn spawn_workers_for_exe(exe: &Path) -> Result<Vec<Arc<Mutex<WorkerProc>>>, String> {
+fn spawn_workers_for_exe(
+    exe: &Path,
+    cancel: Option<&AtomicBool>,
+    drop_cancel: Option<&AtomicBool>,
+) -> Result<Vec<Arc<Mutex<WorkerProc>>>, String> {
     let models = resolve_models(exe)?;
     let gpu_req = if models.is_ncnn {
         match std::env::var("PDFTOOLS_OCR_GPU")
@@ -557,10 +783,15 @@ fn spawn_workers_for_exe(exe: &Path) -> Result<Vec<Arc<Mutex<WorkerProc>>>, Stri
         .unwrap_or(1);
 
     let launch_one = || -> Result<WorkerProc, String> {
-        match WorkerProc::launch(exe, &models, gpu_req) {
+        match WorkerProc::launch(exe, &models, gpu_req, cancel, drop_cancel) {
             Ok(w) => Ok(w),
-            Err(e) if gpu_req >= 0 => WorkerProc::launch(exe, &models, -1)
-                .map_err(|e2| format!("{e}; CPU 回退亦失败: {e2}")),
+            Err(e) if gpu_req >= 0
+                && !cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+                && !drop_cancel.is_some_and(|c| c.load(Ordering::Relaxed)) =>
+            {
+                WorkerProc::launch(exe, &models, -1, cancel, drop_cancel)
+                    .map_err(|e2| format!("{e}; CPU 回退亦失败: {e2}"))
+            }
             Err(e) => Err(e),
         }
     };
@@ -570,36 +801,62 @@ fn spawn_workers_for_exe(exe: &Path) -> Result<Vec<Arc<Mutex<WorkerProc>>>, Stri
     }
 
     let mut out = Vec::with_capacity(worker_count);
+    let mut first_err = None;
     std::thread::scope(|s| {
         let handles: Vec<_> = (0..worker_count)
             .map(|_| s.spawn(launch_one))
             .collect();
         for h in handles {
-            if let Ok(Ok(w)) = h.join() {
-                out.push(Arc::new(Mutex::new(w)));
+            match h.join() {
+                Ok(Ok(w)) => out.push(Arc::new(Mutex::new(w))),
+                Ok(Err(e)) if first_err.is_none() => first_err = Some(e),
+                _ => {}
             }
         }
     });
     if out.is_empty() {
-        return Err("启动并行 OCR worker 失败".to_owned());
+        return Err(first_err.unwrap_or_else(|| "启动并行 OCR worker 失败".to_owned()));
     }
     Ok(out)
 }
 
 pub struct RapidOcrBackend {
     explicit_exe: Option<PathBuf>,
+    cancel: Option<Arc<AtomicBool>>,
+    drop_cancel: Arc<AtomicBool>,
     workers: Arc<Mutex<Vec<Arc<Mutex<WorkerProc>>>>>,
     init_err: Arc<Mutex<Option<String>>>,
+    prewarm_done: Arc<(Mutex<bool>, Condvar)>,
     prewarm_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 impl RapidOcrBackend {
     pub fn new(explicit_exe: Option<PathBuf>) -> Self {
+        Self::new_with_cancel(explicit_exe, None)
+    }
+
+    pub fn new_with_cancel(explicit_exe: Option<PathBuf>, cancel: Option<Arc<AtomicBool>>) -> Self {
         Self {
             explicit_exe,
+            cancel,
+            drop_cancel: Arc::new(AtomicBool::new(false)),
             workers: Arc::new(Mutex::new(Vec::new())),
             init_err: Arc::new(Mutex::new(None)),
+            prewarm_done: Arc::new((Mutex::new(true), Condvar::new())),
             prewarm_thread: Mutex::new(None),
+        }
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancel
+            .as_ref()
+            .is_some_and(|c| c.load(Ordering::Relaxed))
+            || self.drop_cancel.load(Ordering::Relaxed)
+    }
+
+    fn clear_workers(&self) {
+        if let Ok(mut guard) = self.workers.lock() {
+            guard.clear();
         }
     }
 
@@ -641,10 +898,16 @@ impl RapidOcrBackend {
         let Some(exe) = self.resolved_exe() else {
             return;
         };
+        if let Ok(mut done) = self.prewarm_done.0.lock() {
+            *done = false;
+        }
         let workers_arc = Arc::clone(&self.workers);
         let err_arc = Arc::clone(&self.init_err);
+        let cancel_arc = self.cancel.clone();
+        let drop_cancel_arc = Arc::clone(&self.drop_cancel);
+        let done_pair = Arc::clone(&self.prewarm_done);
         let handle = std::thread::spawn(move || {
-            match spawn_workers_for_exe(&exe) {
+            match spawn_workers_for_exe(&exe, cancel_arc.as_deref(), Some(&drop_cancel_arc)) {
                 Ok(ws) => {
                     if let Ok(mut guard) = workers_arc.lock() {
                         *guard = ws;
@@ -656,12 +919,40 @@ impl RapidOcrBackend {
                     }
                 }
             }
+            let (lock, cv) = &*done_pair;
+            if let Ok(mut done) = lock.lock() {
+                *done = true;
+                cv.notify_all();
+            }
         });
         *th_guard = Some(handle);
     }
 
     fn ensure_workers(&self) -> Result<Vec<Arc<Mutex<WorkerProc>>>, String> {
-        // Join background prewarm thread if active
+        if self.is_cancelled() {
+            return Err("已取消识别".to_owned());
+        }
+        // Wait for background prewarm thread with bounded timeout + cancellation polling
+        {
+            let (lock, cv) = &*self.prewarm_done;
+            let deadline = Instant::now() + ocr_init_timeout() + Duration::from_secs(2);
+            let mut done = lock.lock().map_err(|_| "OCR 预热锁异常".to_owned())?;
+            while !*done {
+                if self.is_cancelled() {
+                    return Err("已取消识别".to_owned());
+                }
+                let now = Instant::now();
+                if now >= deadline {
+                    self.drop_cancel.store(true, Ordering::Relaxed);
+                    return Err("OCR 预热初始化超时，已终止子进程".to_owned());
+                }
+                let step = (deadline - now).min(Duration::from_millis(80));
+                let (next_done, _) = cv
+                    .wait_timeout(done, step)
+                    .map_err(|_| "OCR 预热等待失败".to_owned())?;
+                done = next_done;
+            }
+        }
         if let Ok(mut th_guard) = self.prewarm_thread.lock() {
             if let Some(handle) = th_guard.take() {
                 let _ = handle.join();
@@ -682,7 +973,7 @@ impl RapidOcrBackend {
         let exe = self
             .resolved_exe()
             .ok_or_else(|| "未找到 RapidOcrNcnn-json 或 RapidOCR-json 可执行文件".to_owned())?;
-        let ws = spawn_workers_for_exe(&exe)?;
+        let ws = spawn_workers_for_exe(&exe, self.cancel.as_deref(), Some(&self.drop_cancel))?;
         let mut guard = self.workers.lock().map_err(|_| "OCR 锁异常".to_owned())?;
         *guard = ws.clone();
         Ok(ws)
@@ -691,11 +982,13 @@ impl RapidOcrBackend {
 
 impl Drop for RapidOcrBackend {
     fn drop(&mut self) {
+        self.drop_cancel.store(true, Ordering::Relaxed);
         if let Ok(mut th_guard) = self.prewarm_thread.lock() {
             if let Some(handle) = th_guard.take() {
                 let _ = handle.join();
             }
         }
+        self.clear_workers();
     }
 }
 
@@ -806,6 +1099,8 @@ fn dispatch_jobs_to_workers(
     workers: &[Arc<Mutex<WorkerProc>>],
     jobs: Vec<PrepJob>,
     fast: bool,
+    cancel: Option<&AtomicBool>,
+    drop_cancel: Option<&AtomicBool>,
 ) -> Result<Vec<(PrepJob, Vec<Value>)>, String> {
     if jobs.is_empty() {
         return Ok(Vec::new());
@@ -814,7 +1109,7 @@ fn dispatch_jobs_to_workers(
         let b64_list: Vec<String> = jobs.iter().map(|j| j.b64.clone()).collect();
         let batch_data = {
             let mut w = workers[0].lock().map_err(|_| "OCR 锁异常".to_owned())?;
-            w.recognize_batch_b64(&b64_list, fast)?
+            w.recognize_batch_b64(&b64_list, fast, cancel, drop_cancel)?
         };
         return Ok(jobs.into_iter().zip(batch_data).collect());
     }
@@ -831,11 +1126,11 @@ fn dispatch_jobs_to_workers(
         let w1 = Arc::clone(&workers[1]);
         let h0 = s.spawn(move || -> Result<Vec<Vec<Value>>, String> {
             let mut w = w0.lock().map_err(|_| "OCR 锁异常".to_owned())?;
-            w.recognize_batch_b64(&left_b64, fast)
+            w.recognize_batch_b64(&left_b64, fast, cancel, drop_cancel)
         });
         let h1 = s.spawn(move || -> Result<Vec<Vec<Value>>, String> {
             let mut w = w1.lock().map_err(|_| "OCR 锁异常".to_owned())?;
-            w.recognize_batch_b64(&right_b64, fast)
+            w.recognize_batch_b64(&right_b64, fast, cancel, drop_cancel)
         });
         (
             h0.join().unwrap_or_else(|_| Err("OCR worker 0 异常".to_owned())),
@@ -859,6 +1154,10 @@ impl OcrBackend for RapidOcrBackend {
             .is_some_and(|exe| resolve_models(&exe).is_ok())
     }
 
+    fn prewarm(&self) {
+        RapidOcrBackend::prewarm(self);
+    }
+
     fn ocr_pages(
         &self,
         doc: &PdfDoc,
@@ -868,6 +1167,9 @@ impl OcrBackend for RapidOcrBackend {
     ) -> Result<HashMap<usize, Vec<LineBox>>, String> {
         if pages.is_empty() {
             return Ok(HashMap::new());
+        }
+        if self.is_cancelled() {
+            return Err("已取消识别".to_owned());
         }
         let eff_rois: Vec<Roi> = if rois.is_empty() {
             vec![FULL_PAGE_ROI]
@@ -883,6 +1185,21 @@ impl OcrBackend for RapidOcrBackend {
             .unwrap_or(false);
 
         let mut paired: Vec<(PrepJob, Vec<Value>)> = Vec::with_capacity(pages.len() * eff_rois.len());
+        let cancel_ref = self.cancel.as_deref();
+        let drop_cancel_ref = Some(self.drop_cancel.as_ref());
+
+        let run_dispatch = |workers: &[Arc<Mutex<WorkerProc>>],
+                            jobs_to_run: Vec<PrepJob>|
+         -> Result<Vec<(PrepJob, Vec<Value>)>, String> {
+            match dispatch_jobs_to_workers(workers, jobs_to_run, fast, cancel_ref, drop_cancel_ref) {
+                Ok(res) => Ok(res),
+                Err(e) => {
+                    // Drop terminated/timed-out workers so subsequent tasks launch fresh ones
+                    self.clear_workers();
+                    Err(e)
+                }
+            }
+        };
 
         if use_pipeline && pages.len() >= 6 {
             // Chunked pipeline: overlap image prep of chunk k+1 with GPU OCR of chunk k
@@ -894,7 +1211,7 @@ impl OcrBackend for RapidOcrBackend {
             for next_chunk in chunks.into_iter().skip(1) {
                 let jobs_to_run = cur_jobs;
                 let (ocr_res, next_prep) = std::thread::scope(|s| {
-                    let h_ocr = s.spawn(|| dispatch_jobs_to_workers(&workers, jobs_to_run, fast));
+                    let h_ocr = s.spawn(|| run_dispatch(&workers, jobs_to_run));
                     let h_prep = s.spawn(|| {
                         prepare_pages_parallel(doc, next_chunk, &eff_rois, max_side, render_side)
                     });
@@ -910,13 +1227,13 @@ impl OcrBackend for RapidOcrBackend {
                 paired.extend(ocr_res?);
                 cur_jobs = next_prep?;
             }
-            paired.extend(dispatch_jobs_to_workers(&workers, cur_jobs, fast)?);
+            paired.extend(run_dispatch(&workers, cur_jobs)?);
         } else {
             // Prepare images BEFORE waiting for prewarmed OCR engine so first-batch render/decode
             // overlaps 100% with RapidOcrNcnn-json Vulkan/model startup!
             let jobs = prepare_pages_parallel(doc, pages, &eff_rois, max_side, render_side)?;
             let workers = self.ensure_workers()?;
-            paired = dispatch_jobs_to_workers(&workers, jobs, fast)?;
+            paired = run_dispatch(&workers, jobs)?;
         }
 
         let mut out: HashMap<usize, Vec<LineBox>> = HashMap::new();
@@ -928,5 +1245,38 @@ impl OcrBackend for RapidOcrBackend {
             bs.sort_by(|a, b| a.y.total_cmp(&b.y).then_with(|| a.x.total_cmp(&b.x)));
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recv_line_with_deadline_respects_timeout_and_cancel() {
+        let (_tx, rx) = mpsc::channel::<Result<Option<String>, std::io::Error>>();
+
+        let t0 = Instant::now();
+        let err = recv_line_with_deadline(
+            &rx,
+            Instant::now() + Duration::from_millis(120),
+            None,
+            None,
+            "测试",
+        )
+        .unwrap_err();
+        assert!(err.contains("超时"), "unexpected err: {err}");
+        assert!(t0.elapsed() < Duration::from_secs(2));
+
+        let cancel = AtomicBool::new(true);
+        let err_cancel = recv_line_with_deadline(
+            &rx,
+            Instant::now() + Duration::from_secs(10),
+            Some(&cancel),
+            None,
+            "测试",
+        )
+        .unwrap_err();
+        assert!(err_cancel.contains("已取消"), "unexpected err: {err_cancel}");
     }
 }

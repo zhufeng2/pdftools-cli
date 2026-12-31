@@ -240,41 +240,20 @@ impl PdfDoc {
     }
 
     /// Zero-decode full-page JPEG passthrough for clean single-image `DCTDecode` scanned pages
-    /// (`rot == 0`, reasonable dimensions & byte size, non-CMYK, non-inverted).
+    /// (`rot == 0`, reasonable dimensions & byte size, non-CMYK, non-inverted, full-page coverage,
+    /// and no visible native text).
     pub fn try_get_raw_full_page_jpeg(&self, page_num: usize) -> Option<(Vec<u8>, u32, u32)> {
         let page_id = self.get_page_id(page_num)?;
-        let ((bx0, by0, bx1, by1), rot) = page_box_and_rotation_pdfdoc(self, page_id);
+        let (_, rot) = page_box_and_rotation_pdfdoc(self, page_id);
         if rot != 0 {
             return None;
         }
-        let resources_dict = self.get_page_resources(page_id)?;
-        let mut best: Option<(u64, Stream, u32, u32)> = None;
-        let mut image_count = 0usize;
-        let mut visited = HashSet::new();
-        collect_xobject_images(
-            self,
-            &resources_dict,
-            0,
-            &mut visited,
-            &mut best,
-            &mut image_count,
-        );
-        let (_, stream, w, h) = best?;
+        let (stream, w, h) = inspect_full_page_image_xobject(self, page_num)?;
         if w < 300 || h < 300 || w.max(h) > RAW_JPEG_PASSTHROUGH_MAX_SIDE {
             return None;
         }
         if stream.content.len() > RAW_JPEG_PASSTHROUGH_MAX_BYTES || stream.content.len() < 128 {
             return None;
-        }
-        if image_count >= 2 {
-            let pw = (bx1 - bx0).max(1.0);
-            let ph = (by1 - by0).max(1.0);
-            let page_aspect = pw / ph;
-            let img_aspect = w as f32 / h as f32;
-            let ratio = (img_aspect / page_aspect).max(page_aspect / img_aspect);
-            if ratio > 1.75 {
-                return None;
-            }
         }
         let filters = stream_filters(&stream.dict);
         if filters.len() != 1 || filters[0] != "DCTDecode" {
@@ -2073,90 +2052,6 @@ fn decode_flate_image(stream: &Stream, width: u32, height: u32) -> Result<Dynami
     ))
 }
 
-fn collect_xobject_images(
-    doc: &PdfDoc,
-    resources_dict: &Dictionary,
-    depth: usize,
-    visited: &mut HashSet<ObjectId>,
-    best: &mut Option<(u64, Stream, u32, u32)>,
-    image_count: &mut usize,
-) {
-    if depth > 3 {
-        return;
-    }
-    let Ok(xobj_obj) = resources_dict.get(b"XObject") else {
-        return;
-    };
-    let Some(Object::Dictionary(xobj_dict)) = doc.deref_object(xobj_obj) else {
-        return;
-    };
-    for (_, val) in xobj_dict.iter() {
-        let Ok(id) = val.as_reference() else {
-            continue;
-        };
-        if !visited.insert(id) {
-            continue;
-        }
-        let Some(Object::Stream(stream)) = doc.get_object(id) else {
-            continue;
-        };
-        let subtype = stream
-            .dict
-            .get(b"Subtype")
-            .ok()
-            .and_then(|o| o.as_name().ok());
-        match subtype {
-            Some(b"Image") => {
-                // Skip image masks (SMask / ImageMask)
-                let is_mask = stream
-                    .dict
-                    .get(b"ImageMask")
-                    .ok()
-                    .and_then(|o| o.as_bool().ok())
-                    .unwrap_or(false);
-                if is_mask {
-                    continue;
-                }
-                let w = stream
-                    .dict
-                    .get(b"Width")
-                    .ok()
-                    .and_then(|o| o.as_i64().ok())
-                    .unwrap_or(0) as u32;
-                let h = stream
-                    .dict
-                    .get(b"Height")
-                    .ok()
-                    .and_then(|o| o.as_i64().ok())
-                    .unwrap_or(0) as u32;
-                if w == 0 || h == 0 {
-                    continue;
-                }
-                *image_count += 1;
-                let area = w as u64 * h as u64;
-                if area > best.as_ref().map(|b| b.0).unwrap_or(0) {
-                    *best = Some((area, stream, w, h));
-                }
-            }
-            Some(b"Form") => {
-                if let Ok(sub_res) = stream.dict.get(b"Resources") {
-                    if let Some(Object::Dictionary(sub_dict)) = doc.deref_object(sub_res) {
-                        collect_xobject_images(
-                            doc,
-                            &sub_dict,
-                            depth + 1,
-                            visited,
-                            best,
-                            image_count,
-                        );
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
 /// Pure-Rust SIMD JPEG decode via `zune-jpeg` with graceful fallback to `image` crate
 /// for CMYK / YCCK / exotic JPEG streams.
 fn decode_jpeg_simd(bytes: &[u8]) -> Result<DynamicImage, String> {
@@ -2189,31 +2084,312 @@ fn decode_jpeg_simd(bytes: &[u8]) -> Result<DynamicImage, String> {
         .map_err(|e| format!("JPEG 解码失败: {e}"))
 }
 
+fn ctm_mul(cur: [f32; 6], m: [f32; 6]) -> [f32; 6] {
+    [
+        m[0] * cur[0] + m[1] * cur[2],
+        m[0] * cur[1] + m[1] * cur[3],
+        m[2] * cur[0] + m[3] * cur[2],
+        m[2] * cur[1] + m[3] * cur[3],
+        m[4] * cur[0] + m[5] * cur[2] + cur[4],
+        m[4] * cur[1] + m[5] * cur[3] + cur[5],
+    ]
+}
+
+fn ctm_unit_square_bbox(ctm: [f32; 6]) -> (f32, f32, f32, f32) {
+    let corners = [(0.0f32, 0.0f32), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)];
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for (x, y) in corners {
+        let tx = ctm[0] * x + ctm[2] * y + ctm[4];
+        let ty = ctm[1] * x + ctm[3] * y + ctm[5];
+        min_x = min_x.min(tx);
+        min_y = min_y.min(ty);
+        max_x = max_x.max(tx);
+        max_y = max_y.max(ty);
+    }
+    (min_x, min_y, max_x, max_y)
+}
+
+struct DrawnImageEntry {
+    stream: Stream,
+    w: u32,
+    h: u32,
+    bbox: (f32, f32, f32, f32),
+}
+
+struct ContentDrawScan {
+    has_visible_text: bool,
+    drawn_images: Vec<DrawnImageEntry>,
+}
+
+fn scan_drawn_content_stream(
+    doc: &PdfDoc,
+    content_bytes: &[u8],
+    resources_dict: &Dictionary,
+    init_ctm: [f32; 6],
+    depth: usize,
+    visited_forms: &mut HashSet<ObjectId>,
+    out: &mut ContentDrawScan,
+) {
+    if depth > 4 || out.has_visible_text {
+        return;
+    }
+    let Ok(content) = Content::decode(content_bytes) else {
+        return;
+    };
+    let xobj_dict = resources_dict
+        .get(b"XObject")
+        .ok()
+        .and_then(|o| doc.deref_object(o))
+        .and_then(|o| match o {
+            Object::Dictionary(d) => Some(d),
+            _ => None,
+        });
+
+    let mut ctm = init_ctm;
+    let mut tr_mode: i64 = 0;
+    let mut stack: Vec<([f32; 6], i64)> = Vec::new();
+
+    for op in &content.operations {
+        match op.operator.as_str() {
+            "q" => stack.push((ctm, tr_mode)),
+            "Q" => {
+                if let Some((prev_ctm, prev_tr)) = stack.pop() {
+                    ctm = prev_ctm;
+                    tr_mode = prev_tr;
+                }
+            }
+            "cm" if op.operands.len() >= 6 => {
+                if let (Some(a), Some(b), Some(c), Some(d), Some(e), Some(f)) = (
+                    obj_to_f32(&op.operands[0]),
+                    obj_to_f32(&op.operands[1]),
+                    obj_to_f32(&op.operands[2]),
+                    obj_to_f32(&op.operands[3]),
+                    obj_to_f32(&op.operands[4]),
+                    obj_to_f32(&op.operands[5]),
+                ) {
+                    ctm = ctm_mul(ctm, [a, b, c, d, e, f]);
+                }
+            }
+            "Tr" => {
+                if let Some(m) = op.operands.first().and_then(|o| o.as_i64().ok()) {
+                    tr_mode = m;
+                }
+            }
+            "Tj" | "'" | "\"" => {
+                if tr_mode != 3 {
+                    let has_non_ws = op.operands.iter().any(|o| match o {
+                        Object::String(bytes, _) => bytes.iter().any(|&b| !b.is_ascii_whitespace()),
+                        _ => false,
+                    });
+                    if has_non_ws {
+                        out.has_visible_text = true;
+                        return;
+                    }
+                }
+            }
+            "TJ" => {
+                if tr_mode != 3 {
+                    let has_non_ws = op.operands.first().is_some_and(|o| match o {
+                        Object::Array(arr) => arr.iter().any(|item| match item {
+                            Object::String(bytes, _) => {
+                                bytes.iter().any(|&b| !b.is_ascii_whitespace())
+                            }
+                            _ => false,
+                        }),
+                        _ => false,
+                    });
+                    if has_non_ws {
+                        out.has_visible_text = true;
+                        return;
+                    }
+                }
+            }
+            "Do" => {
+                let Some(name) = op.operands.first().and_then(|o| o.as_name().ok()) else {
+                    continue;
+                };
+                let Some(ref xobjs) = xobj_dict else {
+                    continue;
+                };
+                let Ok(val) = xobjs.get(name) else {
+                    continue;
+                };
+                let Ok(id) = val.as_reference() else {
+                    continue;
+                };
+                let Some(Object::Stream(stream)) = doc.get_object(id) else {
+                    continue;
+                };
+                let subtype = stream
+                    .dict
+                    .get(b"Subtype")
+                    .ok()
+                    .and_then(|o| o.as_name().ok());
+                match subtype {
+                    Some(b"Image") => {
+                        let is_mask = stream
+                            .dict
+                            .get(b"ImageMask")
+                            .ok()
+                            .and_then(|o| o.as_bool().ok())
+                            .unwrap_or(false);
+                        if is_mask {
+                            continue;
+                        }
+                        let w = stream
+                            .dict
+                            .get(b"Width")
+                            .ok()
+                            .and_then(|o| o.as_i64().ok())
+                            .unwrap_or(0) as u32;
+                        let h = stream
+                            .dict
+                            .get(b"Height")
+                            .ok()
+                            .and_then(|o| o.as_i64().ok())
+                            .unwrap_or(0) as u32;
+                        if w == 0 || h == 0 {
+                            continue;
+                        }
+                        let bbox = ctm_unit_square_bbox(ctm);
+                        out.drawn_images.push(DrawnImageEntry {
+                            stream,
+                            w,
+                            h,
+                            bbox,
+                        });
+                    }
+                    Some(b"Form") => {
+                        if !visited_forms.insert(id) {
+                            continue;
+                        }
+                        let mut form_ctm = ctm;
+                        if let Ok(mat_obj) = stream.dict.get(b"Matrix") {
+                            if let Some(Object::Array(arr)) = doc.deref_object(mat_obj) {
+                                if arr.len() >= 6 {
+                                    if let (Some(a), Some(b), Some(c), Some(d), Some(e), Some(f)) = (
+                                        obj_to_f32(&arr[0]),
+                                        obj_to_f32(&arr[1]),
+                                        obj_to_f32(&arr[2]),
+                                        obj_to_f32(&arr[3]),
+                                        obj_to_f32(&arr[4]),
+                                        obj_to_f32(&arr[5]),
+                                    ) {
+                                        form_ctm = ctm_mul(form_ctm, [a, b, c, d, e, f]);
+                                    }
+                                }
+                            }
+                        }
+                        let sub_res = stream
+                            .dict
+                            .get(b"Resources")
+                            .ok()
+                            .and_then(|o| doc.deref_object(o))
+                            .and_then(|o| match o {
+                                Object::Dictionary(d) => Some(d),
+                                _ => None,
+                            })
+                            .unwrap_or_else(|| resources_dict.clone());
+                        let mut decoded = stream.clone();
+                        let _ = decoded.decompress();
+                        scan_drawn_content_stream(
+                            doc,
+                            &decoded.content,
+                            &sub_res,
+                            form_ctm,
+                            depth + 1,
+                            visited_forms,
+                            out,
+                        );
+                        visited_forms.remove(&id);
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Inspect a page's actual drawn content stream and return its embedded Image XObject ONLY
+/// when the page is a genuine single full-page raster scan (no visible native text, single
+/// dominant image whose drawn CTM bounding box covers >= 72% of page width and height).
+/// Prevents corner illustrations/figures on text pages from bypassing OS-native full-page rendering.
+fn inspect_full_page_image_xobject(doc: &PdfDoc, page_num: usize) -> Option<(Stream, u32, u32)> {
+    let page_id = doc.get_page_id(page_num)?;
+    let ((bx0, by0, bx1, by1), _) = page_box_and_rotation_pdfdoc(doc, page_id);
+    let pw = (bx1 - bx0).max(1.0);
+    let ph = (by1 - by0).max(1.0);
+    let resources_dict = doc.get_page_resources(page_id)?;
+    let content_bytes = doc.get_page_content(page_id)?;
+
+    let mut scan = ContentDrawScan {
+        has_visible_text: false,
+        drawn_images: Vec::new(),
+    };
+    let mut visited_forms = HashSet::new();
+    scan_drawn_content_stream(
+        doc,
+        &content_bytes,
+        &resources_dict,
+        [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+        0,
+        &mut visited_forms,
+        &mut scan,
+    );
+
+    if scan.has_visible_text || scan.drawn_images.is_empty() {
+        return None;
+    }
+
+    // Check drawn coverage of each image against the page box
+    let mut full_page_candidate: Option<(f32, Stream, u32, u32)> = None;
+    let mut distinct_non_tiny = 0usize;
+    for DrawnImageEntry {
+        stream,
+        w,
+        h,
+        bbox: (ix0, iy0, ix1, iy1),
+    } in scan.drawn_images
+    {
+        let cx0 = ix0.max(bx0);
+        let cy0 = iy0.max(by0);
+        let cx1 = ix1.min(bx1);
+        let cy1 = iy1.min(by1);
+        let dw = (cx1 - cx0).max(0.0);
+        let dh = (cy1 - cy0).max(0.0);
+        let w_cov = dw / pw;
+        let h_cov = dh / ph;
+        let area_cov = w_cov * h_cov;
+        if w_cov >= 0.08 && h_cov >= 0.08 {
+            distinct_non_tiny += 1;
+        }
+        if w >= 300
+            && h >= 300
+            && w_cov >= 0.72
+            && h_cov >= 0.72
+            && area_cov >= 0.65
+            && area_cov > full_page_candidate.as_ref().map(|c| c.0).unwrap_or(0.0)
+        {
+            full_page_candidate = Some((area_cov, stream, w, h));
+        }
+    }
+
+    // If multiple sizable images are drawn (tiled scan or multi-figure page), prefer OS full-page render
+    if distinct_non_tiny > 1 {
+        return None;
+    }
+    full_page_candidate.map(|(_, s, w, h)| (s, w, h))
+}
+
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 fn page_has_direct_full_image_xobject(doc: &PdfDoc, page_num: usize) -> bool {
-    let Some(page_id) = doc.get_page_id(page_num) else {
+    let Some((stream, _, _)) = inspect_full_page_image_xobject(doc, page_num) else {
         return false;
     };
-    let Some(resources_dict) = doc.get_page_resources(page_id) else {
-        return false;
-    };
-    let mut best: Option<(u64, Stream, u32, u32)> = None;
-    let mut image_count = 0usize;
-    let mut visited = HashSet::new();
-    collect_xobject_images(
-        doc,
-        &resources_dict,
-        0,
-        &mut visited,
-        &mut best,
-        &mut image_count,
-    );
-    let Some((_, stream, w, h)) = best else {
-        return false;
-    };
-    if w < 300 || h < 300 {
-        return false;
-    }
     let filters = stream_filters(&stream.dict);
     filters.is_empty()
         || filters
@@ -2225,48 +2401,10 @@ fn try_extract_direct_page_image(doc: &PdfDoc, page_num: usize) -> Result<Dynami
     let page_id = doc
         .get_page_id(page_num)
         .ok_or_else(|| format!("页码越界: {page_num}"))?;
-    let ((bx0, by0, bx1, by1), rot) = page_box_and_rotation_pdfdoc(doc, page_id);
+    let (_, rot) = page_box_and_rotation_pdfdoc(doc, page_id);
 
-    let resources_dict = doc
-        .get_page_resources(page_id)
-        .ok_or_else(|| format!("第 {page_num} 页缺少 Resources"))?;
-
-    let mut best: Option<(u64, Stream, u32, u32)> = None;
-    let mut image_count = 0usize;
-    let mut visited = HashSet::new();
-    collect_xobject_images(
-        doc,
-        &resources_dict,
-        0,
-        &mut visited,
-        &mut best,
-        &mut image_count,
-    );
-
-    let (_, stream, w, h) = best.ok_or_else(|| format!("第 {page_num} 页无嵌入图像 (XObject)"))?;
-
-    // Reject tiny inline figures/logos or tiled horizontal strips so OS rasterizer handles them
-    if w < 300 || h < 300 {
-        return Err(format!(
-            "第 {page_num} 页最大 XObject 尺寸过小 ({w}x{h})，需整页栅格化"
-        ));
-    }
-    if image_count >= 2 {
-        let pw = (bx1 - bx0).max(1.0);
-        let ph = (by1 - by0).max(1.0);
-        let page_aspect = if rot == 90 || rot == 270 {
-            ph / pw
-        } else {
-            pw / ph
-        };
-        let img_aspect = w as f32 / h as f32;
-        let ratio = (img_aspect / page_aspect).max(page_aspect / img_aspect);
-        if ratio > 1.75 {
-            return Err(format!(
-                "第 {page_num} 页为分条拼图/多图混排 ({image_count} 图，最大 {w}x{h})，需整页栅格化"
-            ));
-        }
-    }
+    let (stream, w, h) = inspect_full_page_image_xobject(doc, page_num)
+        .ok_or_else(|| format!("第 {page_num} 页非纯整页扫描图（含可见正文或局部插图），需整页栅格化"))?;
 
     let filters = stream_filters(&stream.dict);
     let mut img = if filters.iter().any(|f| f == "DCTDecode") {
@@ -2344,7 +2482,7 @@ pub fn render_page_image(doc: &Document, page_num: usize) -> Result<DynamicImage
 /// - Grayscale anti-aliased scans (`p95 > 200 && p1 > 0` and not already pure 1-bit): applies
 ///   gentle `gamma = 1.6` to darken thin strokes and isolated digits for DBNet recall.
 /// - Pure 1-bit black/white scans and blank/uniform images are left untouched.
-fn enhance_scan_contrast_inplace(img: &mut DynamicImage) {
+pub(crate) fn enhance_scan_contrast_inplace(img: &mut DynamicImage) {
     let mut hist = [0u32; 256];
     let total_samples: u32 = match img {
         DynamicImage::ImageLuma8(gray) => {
@@ -4426,5 +4564,136 @@ mod tests {
         let out_bin = bin_dyn.as_luma8().unwrap();
         assert_eq!(out_bin.get_pixel(20, 15).0[0], 0);
         assert_eq!(out_bin.get_pixel(80, 80).0[0], 255);
+    }
+
+    #[test]
+    fn corner_illustration_with_text_is_not_mistaken_for_full_page_scan() {
+        let mut doc = Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+
+        // Build a valid 600x600 JPEG stream
+        let mut jpeg_bytes = Vec::new();
+        let img = RgbImage::from_pixel(600, 600, image::Rgb([240, 240, 240]));
+        DynamicImage::ImageRgb8(img)
+            .write_to(&mut Cursor::new(&mut jpeg_bytes), ImageFormat::Jpeg)
+            .unwrap();
+        let img_id = doc.add_object(Stream::new(
+            Dictionary::from_iter(vec![
+                ("Type", Object::Name(b"XObject".to_vec())),
+                ("Subtype", Object::Name(b"Image".to_vec())),
+                ("Width", Object::Integer(600)),
+                ("Height", Object::Integer(600)),
+                ("ColorSpace", Object::Name(b"DeviceRGB".to_vec())),
+                ("BitsPerComponent", Object::Integer(8)),
+                ("Filter", Object::Name(b"DCTDecode".to_vec())),
+            ]),
+            jpeg_bytes.clone(),
+        ));
+        let font_id = doc.add_object(Dictionary::from_iter(vec![
+            ("Type", Object::Name(b"Font".to_vec())),
+            ("Subtype", Object::Name(b"Type1".to_vec())),
+            ("BaseFont", Object::Name(b"Helvetica".to_vec())),
+        ]));
+        let res_id = doc.add_object(Dictionary::from_iter(vec![
+            (
+                "XObject",
+                Object::Dictionary(Dictionary::from_iter(vec![(
+                    "Im1",
+                    Object::Reference(img_id),
+                )])),
+            ),
+            (
+                "Font",
+                Object::Dictionary(Dictionary::from_iter(vec![(
+                    "F1",
+                    Object::Reference(font_id),
+                )])),
+            ),
+        ]));
+
+        // Page 1: 600x600 corner figure (150x150 pt) + visible body text -> MUST NOT direct-extract
+        let c1 = Content {
+            operations: vec![
+                Operation::new("q", vec![]),
+                Operation::new(
+                    "cm",
+                    vec![150.into(), 0.into(), 0.into(), 150.into(), 400.into(), 600.into()],
+                ),
+                Operation::new("Do", vec![Object::Name(b"Im1".to_vec())]),
+                Operation::new("Q", vec![]),
+                Operation::new("BT", vec![]),
+                Operation::new("Tf", vec![Object::Name(b"F1".to_vec()), 12.into()]),
+                Operation::new("Td", vec![72.into(), 700.into()]),
+                Operation::new(
+                    "Tj",
+                    vec![Object::String(b"Visible body paragraph".to_vec(), StringFormat::Literal)],
+                ),
+                Operation::new("ET", vec![]),
+            ],
+        };
+        let c1_id = doc.add_object(Stream::new(Dictionary::new(), c1.encode().unwrap()));
+        let p1_id = doc.add_object(Dictionary::from_iter(vec![
+            ("Type", Object::Name(b"Page".to_vec())),
+            ("Parent", Object::Reference(pages_id)),
+            ("MediaBox", Object::Array(vec![0.into(), 0.into(), 595.into(), 842.into()])),
+            ("Resources", Object::Reference(res_id)),
+            ("Contents", Object::Reference(c1_id)),
+        ]));
+
+        // Page 2: 600x600 full-page scan (595x842 pt) with invisible 3 Tr OCR overlay -> MUST direct-extract
+        let c2 = Content {
+            operations: vec![
+                Operation::new("q", vec![]),
+                Operation::new(
+                    "cm",
+                    vec![595.into(), 0.into(), 0.into(), 842.into(), 0.into(), 0.into()],
+                ),
+                Operation::new("Do", vec![Object::Name(b"Im1".to_vec())]),
+                Operation::new("Q", vec![]),
+                Operation::new("BT", vec![]),
+                Operation::new("Tr", vec![3.into()]),
+                Operation::new("Tf", vec![Object::Name(b"F1".to_vec()), 12.into()]),
+                Operation::new(
+                    "Tj",
+                    vec![Object::String(b"Invisible OCR layer".to_vec(), StringFormat::Literal)],
+                ),
+                Operation::new("ET", vec![]),
+            ],
+        };
+        let c2_id = doc.add_object(Stream::new(Dictionary::new(), c2.encode().unwrap()));
+        let p2_id = doc.add_object(Dictionary::from_iter(vec![
+            ("Type", Object::Name(b"Page".to_vec())),
+            ("Parent", Object::Reference(pages_id)),
+            ("MediaBox", Object::Array(vec![0.into(), 0.into(), 595.into(), 842.into()])),
+            ("Resources", Object::Reference(res_id)),
+            ("Contents", Object::Reference(c2_id)),
+        ]));
+
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(Dictionary::from_iter(vec![
+                ("Type", Object::Name(b"Pages".to_vec())),
+                ("Count", Object::Integer(2)),
+                ("Kids", Object::Array(vec![Object::Reference(p1_id), Object::Reference(p2_id)])),
+            ])),
+        );
+        let cat_id = doc.add_object(Dictionary::from_iter(vec![
+            ("Type", Object::Name(b"Catalog".to_vec())),
+            ("Pages", Object::Reference(pages_id)),
+        ]));
+        doc.trailer.set("Root", Object::Reference(cat_id));
+
+        let pdf = PdfDoc::from_document(doc, PathBuf::new());
+        assert!(
+            pdf.try_get_raw_full_page_jpeg(1).is_none(),
+            "corner illustration + body text must not bypass OS rasterizer"
+        );
+        assert!(try_extract_direct_page_image(&pdf, 1).is_err());
+
+        assert!(
+            pdf.try_get_raw_full_page_jpeg(2).is_some(),
+            "full-page scan with invisible 3 Tr OCR text should keep fast JPEG passthrough"
+        );
+        assert!(try_extract_direct_page_image(&pdf, 2).is_ok());
     }
 }

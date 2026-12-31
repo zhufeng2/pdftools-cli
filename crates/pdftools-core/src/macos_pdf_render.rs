@@ -15,6 +15,7 @@ const K_CG_PDF_CROP_BOX: i32 = 1;
 const K_CG_IMAGE_ALPHA_PREMULTIPLIED_LAST: u32 = 1;
 const K_CG_INTERPOLATION_HIGH: i32 = 3;
 const MAC_RENDER_POOL_WORKERS: usize = 4;
+const MAX_BITMAP_SIDE: f64 = 4096.0;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -158,6 +159,105 @@ unsafe fn open_cg_pdf_document(path: &Path) -> Result<CgPdfDoc, String> {
     Ok(doc)
 }
 
+#[derive(Clone, Copy, Debug)]
+struct RenderGeometry {
+    roi_left_px: f64,
+    roi_bottom_px: f64,
+    scale: f64,
+    dest_w: usize,
+    dest_h: usize,
+    clip_w_px: f64,
+    clip_h_px: f64,
+}
+
+fn is_valid_page_box(b: CGRect) -> bool {
+    b.size.width.is_finite()
+        && b.size.height.is_finite()
+        && b.size.width > 0.0
+        && b.size.height > 0.0
+}
+
+fn select_page_box(crop_box: CGRect, media_box: CGRect) -> CGRect {
+    if is_valid_page_box(crop_box) {
+        crop_box
+    } else if is_valid_page_box(media_box) {
+        media_box
+    } else {
+        CGRect {
+            origin: CGPoint { x: 0.0, y: 0.0 },
+            size: CGSize {
+                width: 612.0,
+                height: 792.0,
+            },
+        }
+    }
+}
+
+fn compute_render_geometry(
+    page_box: CGRect,
+    rot: i32,
+    roi: Option<Roi>,
+    target_max_side: u32,
+) -> Result<RenderGeometry, String> {
+    let (disp_w, disp_h) = if rot == 90 || rot == 270 {
+        (page_box.size.height, page_box.size.width)
+    } else {
+        (page_box.size.width, page_box.size.height)
+    };
+
+    let eff_roi = roi.filter(|&r| r != FULL_PAGE_ROI);
+    let (roi_x0, roi_y0, roi_w, roi_h) = if let Some((rx0, ry0, rx1, ry1)) = eff_roi {
+        if !rx0.is_finite() || !ry0.is_finite() || !rx1.is_finite() || !ry1.is_finite() {
+            return Err("CoreGraphics ROI 坐标包含非有限值 (NaN/Inf)".to_owned());
+        }
+        let nx0 = (rx0 as f64).clamp(0.0, 1.0);
+        let ny0 = (ry0 as f64).clamp(0.0, 1.0);
+        let nx1 = (rx1 as f64).clamp(0.0, 1.0);
+        let ny1 = (ry1 as f64).clamp(0.0, 1.0);
+        let x0 = nx0 * disp_w;
+        let y0 = ny0 * disp_h;
+        let rw = (nx1 * disp_w) - x0;
+        let rh = (ny1 * disp_h) - y0;
+        if !(rw > 0.0 && rh > 0.0) {
+            return Err(format!(
+                "CoreGraphics ROI 区域无效: ({rx0}, {ry0}, {rx1}, {ry1})"
+            ));
+        }
+        (x0, y0, rw, rh)
+    } else {
+        (0.0, 0.0, disp_w, disp_h)
+    };
+
+    // Scale relative to full page dimension so SourceRect ROI strips match full-page DPI,
+    // capped so the rendered ROI never exceeds MAX_BITMAP_SIDE without losing aspect ratio.
+    let page_max_dim = disp_w.max(disp_h);
+    let base_scale = (target_max_side as f64 / page_max_dim).clamp(0.4, 4.0);
+    let max_roi_scale = (MAX_BITMAP_SIDE / roi_w).min(MAX_BITMAP_SIDE / roi_h);
+    let scale = base_scale.min(max_roi_scale);
+    if !scale.is_finite() || scale <= 0.0 {
+        return Err("CoreGraphics 渲染缩放比例无效".to_owned());
+    }
+
+    let raw_w_px = roi_w * scale;
+    let raw_h_px = roi_h * scale;
+    let dest_w = raw_w_px.ceil().clamp(1.0, MAX_BITMAP_SIDE) as usize;
+    let dest_h = raw_h_px.ceil().clamp(1.0, MAX_BITMAP_SIDE) as usize;
+    let clip_w_px = raw_w_px.min(dest_w as f64);
+    let clip_h_px = raw_h_px.min(dest_h as f64);
+    let roi_left_px = roi_x0 * scale;
+    let roi_bottom_px = (disp_h - (roi_y0 + roi_h)).max(0.0) * scale;
+
+    Ok(RenderGeometry {
+        roi_left_px,
+        roi_bottom_px,
+        scale,
+        dest_w,
+        dest_h,
+        clip_w_px,
+        clip_h_px,
+    })
+}
+
 unsafe fn render_page_on_doc(
     pdf_doc: &CgPdfDoc,
     page_num_1based: usize,
@@ -176,53 +276,18 @@ unsafe fn render_page_on_doc(
         return Err(format!("CGPDFDocumentGetPage({page_num_1based}) 返回空指针"));
     }
 
-    let mut page_box = CGPDFPageGetBoxRect(page, K_CG_PDF_CROP_BOX);
-    if !page_box.size.width.is_finite()
-        || !page_box.size.height.is_finite()
-        || page_box.size.width <= 1.0
-        || page_box.size.height <= 1.0
-    {
-        page_box = CGPDFPageGetBoxRect(page, K_CG_PDF_MEDIA_BOX);
-    }
-    if !page_box.size.width.is_finite()
-        || !page_box.size.height.is_finite()
-        || page_box.size.width <= 1.0
-        || page_box.size.height <= 1.0
-    {
-        page_box = CGRect {
-            origin: CGPoint { x: 0.0, y: 0.0 },
-            size: CGSize {
-                width: 612.0,
-                height: 792.0,
-            },
-        };
-    }
+    let crop_box = CGPDFPageGetBoxRect(page, K_CG_PDF_CROP_BOX);
+    let media_box = if is_valid_page_box(crop_box) {
+        crop_box
+    } else {
+        CGPDFPageGetBoxRect(page, K_CG_PDF_MEDIA_BOX)
+    };
+    let page_box = select_page_box(crop_box, media_box);
 
     let rot = CGPDFPageGetRotationAngle(page).rem_euclid(360);
-    let (disp_w, disp_h) = if rot == 90 || rot == 270 {
-        (page_box.size.height, page_box.size.width)
-    } else {
-        (page_box.size.width, page_box.size.height)
-    };
-
-    let eff_roi = roi.filter(|&r| r != FULL_PAGE_ROI);
-    let (roi_x0, roi_y0, roi_w, roi_h) = if let Some((rx0, ry0, rx1, ry1)) = eff_roi {
-        let x0 = rx0.clamp(0.0, 1.0) as f64 * disp_w;
-        let y0 = ry0.clamp(0.0, 1.0) as f64 * disp_h;
-        let x1 = rx1.clamp(0.0, 1.0) as f64 * disp_w;
-        let y1 = ry1.clamp(0.0, 1.0) as f64 * disp_h;
-        let rw = (x1 - x0).max(1.0).min((disp_w - x0).max(1.0));
-        let rh = (y1 - y0).max(1.0).min((disp_h - y0).max(1.0));
-        (x0, y0, rw, rh)
-    } else {
-        (0.0, 0.0, disp_w, disp_h)
-    };
-
-    // Scale relative to full page dimension so SourceRect ROI strips match full-page DPI
-    let page_max_dim = disp_w.max(disp_h).max(1.0);
-    let scale = (target_max_side as f64 / page_max_dim).clamp(0.4, 4.0);
-    let dest_w = (roi_w * scale).round().clamp(16.0, 4096.0) as usize;
-    let dest_h = (roi_h * scale).round().clamp(16.0, 4096.0) as usize;
+    let geom = compute_render_geometry(page_box, rot, roi, target_max_side)?;
+    let dest_w = geom.dest_w;
+    let dest_h = geom.dest_h;
 
     let bytes_per_row = dest_w
         .checked_mul(4)
@@ -270,13 +335,21 @@ unsafe fn render_page_on_doc(
     CGContextSetShouldAntialias(ctx.0, true);
     CGContextSetShouldSmoothFonts(ctx.0, true);
 
-    // Map top-down ROI in upright page points onto bottom-left CGBitmapContext pixels
-    let roi_left_px = roi_x0 * scale;
-    let roi_bottom_px = (disp_h - (roi_y0 + roi_h)).max(0.0) * scale;
-
+    // Map top-down ROI in upright page points onto bottom-left CGBitmapContext pixels,
+    // clipping strictly to the exact requested ROI pixel extent.
     CGContextSaveGState(ctx.0);
-    CGContextTranslateCTM(ctx.0, -roi_left_px, -roi_bottom_px);
-    CGContextScaleCTM(ctx.0, scale, scale);
+    CGContextClipToRect(
+        ctx.0,
+        CGRect {
+            origin: CGPoint { x: 0.0, y: 0.0 },
+            size: CGSize {
+                width: geom.clip_w_px,
+                height: geom.clip_h_px,
+            },
+        },
+    );
+    CGContextTranslateCTM(ctx.0, -geom.roi_left_px, -geom.roi_bottom_px);
+    CGContextScaleCTM(ctx.0, geom.scale, geom.scale);
     match rot {
         90 => {
             CGContextTranslateCTM(ctx.0, 0.0, page_box.size.width);
@@ -382,58 +455,76 @@ impl MacPdfRenderer {
             .unwrap_or(MAC_RENDER_POOL_WORKERS);
 
         let mut init_rxs = Vec::with_capacity(n_workers);
-        let mut workers = Vec::with_capacity(n_workers);
+        // Construct WorkerPool upfront so Drop shuts down and joins any already-spawned
+        // workers if a subsequent thread spawn fails or initialization aborts.
+        let mut pool = WorkerPool {
+            shared: Arc::clone(&shared),
+            workers: Vec::with_capacity(n_workers),
+        };
+        let mut first_err: Option<String> = None;
 
-        for _ in 0..n_workers {
+        for worker_idx in 0..n_workers {
             let (init_tx, init_rx) = mpsc::sync_channel::<Result<(), String>>(1);
             let pdf_path = self.path.clone();
             let q_shared = Arc::clone(&shared);
-            let handle = thread::spawn(move || {
-                let pdf_doc = match unsafe { open_cg_pdf_document(&pdf_path) } {
-                    Ok(d) => d,
-                    Err(e) => {
-                        let _ = init_tx.send(Err(e));
-                        return;
-                    }
-                };
-                let _ = init_tx.send(Ok(()));
+            let spawn_res = thread::Builder::new()
+                .name(format!("cgpdf-worker-{worker_idx}"))
+                .spawn(move || {
+                    let pdf_doc = match unsafe { open_cg_pdf_document(&pdf_path) } {
+                        Ok(d) => d,
+                        Err(e) => {
+                            let _ = init_tx.send(Err(e));
+                            return;
+                        }
+                    };
+                    let _ = init_tx.send(Ok(()));
 
-                let (lock, cv) = &*q_shared;
-                loop {
-                    let req = {
-                        let Ok(mut q) = lock.lock() else {
-                            break;
-                        };
-                        while q.tasks.is_empty() && !q.shutdown {
-                            let Ok(next_q) = cv.wait(q) else {
-                                return;
+                    let (lock, cv) = &*q_shared;
+                    loop {
+                        let req = {
+                            let Ok(mut q) = lock.lock() else {
+                                break;
                             };
-                            q = next_q;
-                        }
-                        if let Some(r) = q.tasks.pop_front() {
-                            r
-                        } else {
-                            break;
-                        }
-                    };
-                    let res = unsafe {
-                        render_page_on_doc(
-                            &pdf_doc,
-                            req.page_num_1based,
-                            req.roi,
-                            req.target_max_side,
-                        )
-                    };
-                    let _ = req.reply.send(res);
+                            while q.tasks.is_empty() && !q.shutdown {
+                                let Ok(next_q) = cv.wait(q) else {
+                                    return;
+                                };
+                                q = next_q;
+                            }
+                            if let Some(r) = q.tasks.pop_front() {
+                                r
+                            } else {
+                                break;
+                            }
+                        };
+                        let res = unsafe {
+                            render_page_on_doc(
+                                &pdf_doc,
+                                req.page_num_1based,
+                                req.roi,
+                                req.target_max_side,
+                            )
+                        };
+                        let _ = req.reply.send(res);
+                    }
+                    drop(pdf_doc);
+                });
+
+            match spawn_res {
+                Ok(handle) => {
+                    pool.workers.push(handle);
+                    init_rxs.push(init_rx);
                 }
-                drop(pdf_doc);
-            });
-            init_rxs.push(init_rx);
-            workers.push(handle);
+                Err(e) => {
+                    if first_err.is_none() {
+                        first_err = Some(format!("创建 CoreGraphics 渲染线程失败: {e}"));
+                    }
+                    break;
+                }
+            }
         }
 
         let mut ok_count = 0usize;
-        let mut first_err: Option<String> = None;
         for rx in init_rxs {
             match rx.recv() {
                 Ok(Ok(())) => ok_count += 1,
@@ -450,21 +541,11 @@ impl MacPdfRenderer {
             }
         }
         if ok_count == 0 {
-            let (lock, cv) = &*shared;
-            if let Ok(mut q) = lock.lock() {
-                q.shutdown = true;
-                cv.notify_all();
-            }
-            for h in workers {
-                let _ = h.join();
-            }
+            drop(pool);
             return Err(first_err.unwrap_or_else(|| "CoreGraphics PDF 初始化失败".to_owned()));
         }
 
-        *guard = Some(WorkerPool {
-            shared: Arc::clone(&shared),
-            workers,
-        });
+        *guard = Some(pool);
         Ok(shared)
     }
 
@@ -504,5 +585,81 @@ impl MacPdfRenderer {
         target_max_side: u32,
     ) -> Result<DynamicImage, String> {
         self.render_page_roi(page_num_1based, None, target_max_side)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rect(w: f64, h: f64) -> CGRect {
+        CGRect {
+            origin: CGPoint { x: 0.0, y: 0.0 },
+            size: CGSize {
+                width: w,
+                height: h,
+            },
+        }
+    }
+
+    #[test]
+    fn small_roi_does_not_inflate_bitmap_or_clip_bounds() {
+        let g = compute_render_geometry(
+            rect(1024.0, 1024.0),
+            0,
+            Some((0.25, 0.25, 0.25 + 8.0 / 1024.0, 0.25 + 8.0 / 1024.0)),
+            1024,
+        )
+        .expect("valid 8pt ROI");
+        assert_eq!(g.dest_w, 8);
+        assert_eq!(g.dest_h, 8);
+        assert!((g.clip_w_px - 8.0).abs() < 1e-6);
+        assert!((g.clip_h_px - 8.0).abs() < 1e-6);
+
+        // Fractional pixel extent (8.25px) must ceil to 9px so coverage is never truncated.
+        let gf = compute_render_geometry(
+            rect(1024.0, 1024.0),
+            0,
+            Some((0.25, 0.25, 0.25 + 8.25 / 1024.0, 0.25 + 8.25 / 1024.0)),
+            1024,
+        )
+        .expect("valid 8.25pt ROI");
+        assert_eq!(gf.dest_w, 9);
+        assert_eq!(gf.dest_h, 9);
+        assert!((gf.clip_w_px - 8.25).abs() < 1e-4);
+        assert!((gf.clip_h_px - 8.25).abs() < 1e-4);
+    }
+
+    #[test]
+    fn subpoint_roi_preserves_fractional_extent() {
+        let g = compute_render_geometry(
+            rect(512.0, 512.0),
+            0,
+            Some((0.5, 0.0, 0.5 + 0.5 / 512.0, 0.5)),
+            512,
+        )
+        .expect("valid 0.5pt ROI");
+        assert_eq!(g.dest_w, 1);
+        assert!((g.clip_w_px - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn nan_and_empty_rois_are_rejected() {
+        assert!(compute_render_geometry(rect(612.0, 792.0), 0, Some((f32::NAN, 0.0, 1.0, 1.0)), 1000).is_err());
+        assert!(compute_render_geometry(rect(612.0, 792.0), 0, Some((0.5, 0.0, 0.5, 1.0)), 1000).is_err());
+        assert!(compute_render_geometry(rect(612.0, 792.0), 0, Some((0.8, 0.0, 0.2, 1.0)), 1000).is_err());
+    }
+
+    #[test]
+    fn positive_one_point_crop_box_is_preserved() {
+        let crop = rect(1.0, 1.0);
+        let media = rect(612.0, 792.0);
+        let chosen = select_page_box(crop, media);
+        assert_eq!(chosen.size.width, 1.0);
+        assert_eq!(chosen.size.height, 1.0);
+
+        let fallback = select_page_box(rect(0.0, 10.0), media);
+        assert_eq!(fallback.size.width, 612.0);
+        assert_eq!(fallback.size.height, 792.0);
     }
 }

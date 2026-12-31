@@ -9,6 +9,8 @@ pub mod service;
 pub mod toc_parser;
 #[cfg(target_os = "macos")]
 pub(crate) mod macos_pdf_render;
+#[cfg(target_os = "macos")]
+pub mod macos_vision_ocr;
 #[cfg(target_os = "windows")]
 pub(crate) mod win_pdf_render;
 pub mod zotero;

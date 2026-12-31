@@ -1,4 +1,6 @@
-use crate::config::{get_default_llm_mode_from, load_config, save_full_settings, summarize_config};
+use crate::config::{
+    get_default_llm_mode_from, load_config, load_config_from, save_full_settings, summarize_config,
+};
 use crate::llm::LlmClient;
 use crate::models::{
     ApplyReport, AuditDirReport, AuditPdfReport, AuditReport, AutoOptions, AutoProgress,
@@ -6,7 +8,7 @@ use crate::models::{
     SectionPageText, SectionReadReport, SplitReport, TocNode, WriteInfo, ZoteroListReport,
     FULL_PAGE_ROI,
 };
-use crate::ocr::{OcrBackend, RapidOcrBackend};
+use crate::ocr::{default_ocr_backend, OcrBackend};
 use crate::offset_verifier::{
     apply_offset_to_nodes, auto_detect_offset, detect_toc_pages, extract_roman_anchors,
     get_pages_lines, resolve_roman_pages, verify_toc, PageCache,
@@ -132,6 +134,29 @@ impl PdfTocService {
         if nodes.is_empty() {
             return Err("目录文本中未解析到任何有效条目".to_owned());
         }
+        let has_roman = nodes.iter().any(|n| n.is_roman);
+        let mut roman_start_page = None;
+        if has_roman {
+            if offset <= 0 {
+                return Err(
+                    "手动目录包含罗马页码，但当前偏移量 <= 0，无法确定罗马前言起始页；请指定正偏移量 (--offset) 或改用 @绝对页码。"
+                        .to_owned(),
+                );
+            }
+            for n in &mut nodes {
+                if n.is_roman {
+                    let rv = n.book_page.unwrap_or(0);
+                    if rv < 1 || rv > offset {
+                        return Err(format!(
+                            "罗马页码条目 '{}' ({}) 超出前言范围 1..{}，请核对偏移量或改用 @绝对页码。",
+                            n.title, n.roman_label, offset
+                        ));
+                    }
+                    n.pdf_page = rv;
+                }
+            }
+            roman_start_page = Some(1);
+        }
         apply_offset_to_nodes(&mut nodes, offset, total_pages);
         let offset_res = OffsetResult {
             offset,
@@ -157,7 +182,7 @@ impl PdfTocService {
             offset,
             output_path,
             write_page_labels,
-            None,
+            roman_start_page,
         )?;
         Ok(ApplyReport {
             status: "written".to_owned(),
@@ -290,17 +315,8 @@ impl PdfTocService {
         let doc = PdfDoc::open(pdf_path)?;
         let sample: Vec<usize> = (1..=total_pages.min(15)).collect();
         let is_scanned = !has_native_text_layer_pdfdoc(&doc, &sample);
-        let ocr_inst = if is_scanned {
-            let b = RapidOcrBackend::new(None);
-            if b.is_available() {
-                Some(b)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        let ocr_ref: Option<&dyn OcrBackend> = ocr_inst.as_ref().map(|b| b as &dyn OcrBackend);
+        let ocr_inst = default_ocr_backend(None);
+        let ocr_ref: Option<&dyn OcrBackend> = ocr_inst.as_deref();
         let mut cache = PageCache::new();
 
         let (page_boxes, source) = get_pages_lines(
@@ -426,13 +442,42 @@ impl PdfTocService {
     }
 
     pub fn auto(pdf_path: &Path, opts: &AutoOptions) -> Result<AutoReport, String> {
-        Self::auto_with_progress(pdf_path, opts, None, |_| {})
+        Self::auto_with_progress_cancellable(pdf_path, opts, None, |_| {})
     }
 
     pub fn auto_with_progress<F>(
         pdf_path: &Path,
         opts: &AutoOptions,
         cancel: Option<&AtomicBool>,
+        on_progress: F,
+    ) -> Result<AutoReport, String>
+    where
+        F: FnMut(AutoProgress),
+    {
+        let cancel_arc = cancel.map(|c| {
+            std::sync::Arc::new(AtomicBool::new(c.load(Ordering::Relaxed)))
+        });
+        Self::auto_with_progress_inner(pdf_path, opts, cancel, cancel_arc, on_progress)
+    }
+
+    pub fn auto_with_progress_cancellable<F>(
+        pdf_path: &Path,
+        opts: &AutoOptions,
+        cancel: Option<std::sync::Arc<AtomicBool>>,
+        on_progress: F,
+    ) -> Result<AutoReport, String>
+    where
+        F: FnMut(AutoProgress),
+    {
+        let cancel_ref = cancel.clone();
+        Self::auto_with_progress_inner(pdf_path, opts, cancel_ref.as_deref(), cancel, on_progress)
+    }
+
+    fn auto_with_progress_inner<F>(
+        pdf_path: &Path,
+        opts: &AutoOptions,
+        cancel: Option<&AtomicBool>,
+        cancel_arc: Option<std::sync::Arc<AtomicBool>>,
         mut on_progress: F,
     ) -> Result<AutoReport, String>
     where
@@ -466,7 +511,17 @@ impl PdfTocService {
         let sample: Vec<usize> = (1..=total_pages.min(25)).collect();
         let is_scanned = !has_native_text_layer_pdfdoc(&doc, &sample);
 
-        let cfg = load_config().unwrap_or_default();
+        let cfg = match opts
+            .config_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(dir) => {
+                load_config_from(&Path::new(dir).join(".pdftools-cli.json")).unwrap_or_default()
+            }
+            None => load_config().unwrap_or_default(),
+        };
         let llm_mode = opts
             .llm_mode
             .as_deref()
@@ -476,18 +531,15 @@ impl PdfTocService {
         let llm_enabled = llm_mode != "off" && llm_mode != "never";
         let want_polish = llm_mode == "polish" || (llm_mode == "polish-scanned" && is_scanned);
 
-        let ocr_inst = if is_scanned {
-            let b = RapidOcrBackend::new(None);
-            if b.is_available() {
+        // Always initialize platform OCR backend lazily (even on digital/hybrid PDFs) so
+        // individual image-only TOC pages can fall back to OCR; prewarm eagerly only on scans.
+        let ocr_inst = default_ocr_backend(cancel_arc);
+        if is_scanned {
+            if let Some(ref b) = ocr_inst {
                 b.prewarm();
-                Some(b)
-            } else {
-                None
             }
-        } else {
-            None
-        };
-        let ocr_ref: Option<&dyn OcrBackend> = ocr_inst.as_ref().map(|b| b as &dyn OcrBackend);
+        }
+        let ocr_ref: Option<&dyn OcrBackend> = ocr_inst.as_deref();
         let mut cache = PageCache::new();
 
         // Step 1: Locate TOC pages
@@ -543,8 +595,11 @@ impl PdfTocService {
         let mut llm_usage = std::collections::HashMap::new();
 
         if (nodes.is_empty() && llm_enabled) || llm_mode == "always" {
-            let mut llm =
-                LlmClient::from_config(opts.llm_provider.as_deref(), opts.llm_model.as_deref());
+            let mut llm = LlmClient::from_config_map(
+                opts.llm_provider.as_deref(),
+                opts.llm_model.as_deref(),
+                &cfg,
+            );
             if llm.is_available() {
                 on_progress(AutoProgress {
                     percent: 0.56,
@@ -609,8 +664,11 @@ impl PdfTocService {
 
         // Optional sparse-diff LLM polish
         if want_polish && !llm_used {
-            let mut llm =
-                LlmClient::from_config(opts.llm_provider.as_deref(), opts.llm_model.as_deref());
+            let mut llm = LlmClient::from_config_map(
+                opts.llm_provider.as_deref(),
+                opts.llm_model.as_deref(),
+                &cfg,
+            );
             if llm.is_available() {
                 on_progress(AutoProgress {
                     percent: 0.86,
@@ -872,5 +930,58 @@ mod tests {
             err.contains("路径不存在"),
             "expected not-found error without panic, got: {err}"
         );
+    }
+
+    #[test]
+    fn apply_maps_roman_front_matter_pages_consistently_with_page_labels() {
+        let dir = std::env::temp_dir().join(format!(
+            "pdftools_roman_apply_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("roman_src.pdf");
+        let out = dir.join("roman_out.pdf");
+
+        let mut doc = lopdf::Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+        let mut kids = Vec::new();
+        for _ in 1..=12 {
+            let pid = doc.add_object(lopdf::Dictionary::from_iter(vec![
+                ("Type", lopdf::Object::Name(b"Page".to_vec())),
+                ("Parent", lopdf::Object::Reference(pages_id)),
+                (
+                    "MediaBox",
+                    lopdf::Object::Array(vec![0.into(), 0.into(), 595.into(), 842.into()]),
+                ),
+            ]));
+            kids.push(lopdf::Object::Reference(pid));
+        }
+        doc.objects.insert(
+            pages_id,
+            lopdf::Object::Dictionary(lopdf::Dictionary::from_iter(vec![
+                ("Type", lopdf::Object::Name(b"Pages".to_vec())),
+                ("Count", lopdf::Object::Integer(12)),
+                ("Kids", lopdf::Object::Array(kids)),
+            ])),
+        );
+        let cat_id = doc.add_object(lopdf::Dictionary::from_iter(vec![
+            ("Type", lopdf::Object::Name(b"Catalog".to_vec())),
+            ("Pages", lopdf::Object::Reference(pages_id)),
+        ]));
+        doc.trailer.set("Root", lopdf::Object::Reference(cat_id));
+        doc.save(&src).unwrap();
+
+        let toc = "Preface ii\nThanks iv\nBody 1\n";
+        let rep = PdfTocService::apply(&src, toc, 4, Some(&out), true).unwrap();
+        assert_eq!(rep.entry_count, 3);
+        let out_info = PdfTocService::outline(&out, None).unwrap();
+        let pages: Vec<i32> = out_info.entries.iter().map(|e| e.pdf_page).collect();
+        assert_eq!(pages, vec![2, 4, 5]);
+
+        // Roman pages with non-positive offset must fail loudly instead of silently clamping to page 1
+        assert!(PdfTocService::apply(&src, toc, 0, Some(&out), true).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

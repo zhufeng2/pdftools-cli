@@ -2,6 +2,7 @@
 
 mod fonts;
 mod icons;
+mod macos_open_events;
 mod screens;
 mod theme;
 
@@ -130,10 +131,13 @@ pub struct BatchItem {
 
 enum WorkerMsg {
     Inspected {
+        doc_gen: u64,
         inspect: Result<InspectInfo, String>,
         outline: Option<Result<OutlineInfo, String>>,
     },
     PreviewLoaded {
+        doc_gen: u64,
+        req_id: u64,
         page: usize,
         res: Result<PagePreview, String>,
     },
@@ -217,6 +221,8 @@ pub struct InkMarkApp {
     pub page_jump_editing: bool,
     pub page_jump_just_entered: bool,
     pub page_jump_input: String,
+    doc_gen: u64,
+    preview_req_id: u64,
 
     // Recognition progress
     pub progress_pct: f32,
@@ -321,6 +327,7 @@ impl InkMarkApp {
     ) -> Self {
         fonts::install_cjk_fonts(&cc.egui_ctx);
         theme::apply_inkmark_theme(&cc.egui_ctx, force_dark);
+        macos_open_events::register_repaint_context(&cc.egui_ctx);
         let (tx, rx) = mpsc::channel();
         let config = PdfTocService::config_show();
         let model_preset_idx = MODEL_PRESETS
@@ -355,6 +362,8 @@ impl InkMarkApp {
             page_jump_editing: false,
             page_jump_just_entered: false,
             page_jump_input: String::new(),
+            doc_gen: 0,
+            preview_req_id: 0,
             progress_pct: 0.0,
             progress_stage: AutoStage::DetectingToc,
             progress_detail: String::new(),
@@ -1131,16 +1140,22 @@ impl InkMarkApp {
             dry_run,
             force: force_override.unwrap_or(self.force_write),
             write_page_labels: !self.no_page_labels,
+            config_dir: None,
         })
     }
 
     pub fn load_single_pdf(&mut self, path: PathBuf, ctx: &egui::Context, go_compare: bool) {
+        self.doc_gen = self.doc_gen.wrapping_add(1);
+        let doc_gen = self.doc_gen;
+        self.preview_req_id = self.preview_req_id.wrapping_add(1);
         self.auto_job_id = self.auto_job_id.wrapping_add(1);
         self.cancel_flag.store(true, Ordering::Relaxed);
+        self.inspect = None;
         self.last_error = None;
         self.last_auto = None;
         self.write_banner = None;
         self.editing_outline = false;
+        self.preview_loading = false;
         self.preview_texture = None;
         self.preview_text_lines = None;
         self.preview_page_num = 1;
@@ -1160,14 +1175,13 @@ impl InkMarkApp {
             } else {
                 None
             };
-            let _ = tx.send(WorkerMsg::Inspected { inspect, outline });
+            let _ = tx.send(WorkerMsg::Inspected {
+                doc_gen,
+                inspect,
+                outline,
+            });
             repaint.request_repaint();
         });
-        self.set_preview_page_internal(
-            self.inspect.as_ref().map(|i| PathBuf::from(&i.pdf_path)),
-            1,
-            ctx,
-        );
     }
 
     pub fn set_preview_page(&mut self, page: usize, ctx: &egui::Context) {
@@ -1186,13 +1200,21 @@ impl InkMarkApp {
         let Some(p) = path else {
             return;
         };
+        self.preview_req_id = self.preview_req_id.wrapping_add(1);
+        let req_id = self.preview_req_id;
+        let doc_gen = self.doc_gen;
         self.preview_page_num = page;
         self.preview_loading = true;
         let tx = self.tx.clone();
         let repaint = ctx.clone();
         std::thread::spawn(move || {
             let res = PdfTocService::preview_page(&p, page);
-            let _ = tx.send(WorkerMsg::PreviewLoaded { page, res });
+            let _ = tx.send(WorkerMsg::PreviewLoaded {
+                doc_gen,
+                req_id,
+                page,
+                res,
+            });
             repaint.request_repaint();
         });
     }
@@ -1233,7 +1255,11 @@ impl InkMarkApp {
         std::thread::spawn(move || {
             let tx_p = tx.clone();
             let rp_p = repaint.clone();
-            let res = PdfTocService::auto_with_progress(&pdf_path, &opts, Some(&cancel), move |prog| {
+            let res = PdfTocService::auto_with_progress_cancellable(
+                &pdf_path,
+                &opts,
+                Some(cancel.clone()),
+                move |prog| {
                 let _ = tx_p.send(WorkerMsg::AutoProgress {
                     job_id,
                     progress: prog,
@@ -1674,16 +1700,40 @@ impl InkMarkApp {
                 repaint.request_repaint();
 
                 if skip_existing {
-                    if let Ok(info) = PdfTocService::inspect(&path) {
-                        if info.bookmark_count >= 3 {
+                    match PdfTocService::inspect(&path) {
+                        Ok(info) => {
+                            if info.bookmark_count > 0 {
+                                let _ = tx.send(WorkerMsg::BatchItemUpdated {
+                                    idx,
+                                    status: BatchStatus::Skipped,
+                                    detail: format!(
+                                        "{} 页 · 已有 {} 条书签，跳过",
+                                        info.total_pages, info.bookmark_count
+                                    ),
+                                    elapsed_ms: 50.0,
+                                    bookmarks: 0,
+                                    llm_tokens: 0,
+                                    used_llm: false,
+                                    used_ocr: false,
+                                    confidence: String::new(),
+                                    matched_anchors: 0,
+                                    sampled_anchors: 0,
+                                    max_level: 0,
+                                    ocr_pages: 0,
+                                    toc_pages: None,
+                                    offset: None,
+                                });
+                                repaint.request_repaint();
+                                continue;
+                            }
+                        }
+                        Err(e) => {
+                            let msg = format!("预检书签失败，已跳过保护原件: {e}");
                             let _ = tx.send(WorkerMsg::BatchItemUpdated {
                                 idx,
-                                status: BatchStatus::Skipped,
-                                detail: format!(
-                                    "{} 页 · 已有 {} 条书签，跳过",
-                                    info.total_pages, info.bookmark_count
-                                ),
-                                elapsed_ms: 50.0,
+                                status: BatchStatus::Failed(msg.clone()),
+                                detail: msg,
+                                elapsed_ms: 0.0,
                                 bookmarks: 0,
                                 llm_tokens: 0,
                                 used_llm: false,
@@ -1704,7 +1754,11 @@ impl InkMarkApp {
 
                 let tx_p = tx.clone();
                 let rp_p = repaint.clone();
-                match PdfTocService::auto_with_progress(&path, &opts, Some(&cancel), move |prog| {
+                match PdfTocService::auto_with_progress_cancellable(
+                    &path,
+                    &opts,
+                    Some(cancel.clone()),
+                    move |prog| {
                     let _ = tx_p.send(WorkerMsg::BatchItemProgress {
                         idx,
                         percent: prog.percent.clamp(0.05, 0.98),
@@ -2007,7 +2061,14 @@ impl InkMarkApp {
     fn poll_worker(&mut self, ctx: &egui::Context) {
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
-                WorkerMsg::Inspected { inspect, outline } => {
+                WorkerMsg::Inspected {
+                    doc_gen,
+                    inspect,
+                    outline,
+                } => {
+                    if doc_gen != self.doc_gen {
+                        continue;
+                    }
                     self.busy = false;
                     match inspect {
                         Ok(info) => {
@@ -2023,14 +2084,25 @@ impl InkMarkApp {
                             self.inspect = Some(info);
                             self.record_recent(name, p, "目录校对".to_owned(), false);
                         }
-                        Err(e) => self.last_error = Some(e),
+                        Err(e) => {
+                            self.inspect = None;
+                            self.last_error = Some(e);
+                        }
                     }
                     if let Some(Ok(out)) = outline {
                         self.working_nodes = out.entries;
                     }
                 }
-                WorkerMsg::PreviewLoaded { page, res } => {
-                    if page != self.preview_page_num {
+                WorkerMsg::PreviewLoaded {
+                    doc_gen,
+                    req_id,
+                    page,
+                    res,
+                } => {
+                    if doc_gen != self.doc_gen
+                        || req_id != self.preview_req_id
+                        || page != self.preview_page_num
+                    {
                         continue;
                     }
                     self.preview_loading = false;
@@ -2313,20 +2385,13 @@ impl InkMarkApp {
         }
     }
 
-    fn handle_file_drop(&mut self, ctx: &egui::Context) {
-        let dropped: Vec<PathBuf> = ctx.input(|i| {
-            i.raw
-                .dropped_files
-                .iter()
-                .filter_map(|f| f.path.clone())
-                .collect()
-        });
-        if dropped.is_empty() {
+    fn open_incoming_paths(&mut self, incoming: Vec<PathBuf>, ctx: &egui::Context) {
+        if incoming.is_empty() {
             return;
         }
         let mut pdfs = Vec::new();
         let mut dirs = Vec::new();
-        for p in dropped {
+        for p in incoming {
             if p.is_dir() {
                 dirs.push(p);
             } else if p
@@ -2359,6 +2424,24 @@ impl InkMarkApp {
         } else {
             self.load_single_pdf(pdfs[0].clone(), ctx, true);
         }
+    }
+
+    fn handle_file_drop(&mut self, ctx: &egui::Context) {
+        let pending = macos_open_events::drain_pending_paths();
+        if !pending.is_empty() {
+            self.open_incoming_paths(pending, ctx);
+        }
+        let dropped: Vec<PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .filter_map(|f| f.path.clone())
+                .collect()
+        });
+        if dropped.is_empty() {
+            return;
+        }
+        self.open_incoming_paths(dropped, ctx);
     }
 
     fn render_drop_overlay(&self, ctx: &egui::Context) {
@@ -3029,7 +3112,11 @@ fn run_cli(args: &[String]) -> i32 {
                     other if other.starts_with('-') => {
                         return emit_err(format!("Unknown flag for 'apply': {other}"));
                     }
-                    _ => {}
+                    extra => {
+                        return emit_err(format!(
+                            "Unexpected positional argument for 'apply': '{extra}'. To save to a separate file without overwriting the input PDF, pass -o <OUTPUT>."
+                        ));
+                    }
                 }
                 i += 1;
             }
@@ -3290,7 +3377,11 @@ fn run_cli(args: &[String]) -> i32 {
                     other if other.starts_with('-') => {
                         return emit_err(format!("Unknown flag for 'auto': {other}"));
                     }
-                    _ => {}
+                    extra => {
+                        return emit_err(format!(
+                            "Unexpected positional argument for 'auto': '{extra}'. To save to a separate file without overwriting the input PDF, pass -o <OUTPUT>."
+                        ));
+                    }
                 }
                 i += 1;
             }
@@ -3474,6 +3565,7 @@ fn main() -> eframe::Result<()> {
 
     let mut dump_dir: Option<PathBuf> = None;
     let mut force_dark = false;
+    let mut initial_open_paths: Vec<PathBuf> = Vec::new();
     let mut i = 0;
     while i < args.len() {
         if args[i] == "--dump-screens" {
@@ -3483,9 +3575,17 @@ fn main() -> eframe::Result<()> {
             }
         } else if args[i] == "--dark" {
             force_dark = true;
+        } else if !args[i].starts_with('-') {
+            let p = PathBuf::from(&args[i]);
+            if p.exists() {
+                initial_open_paths.push(p);
+            }
         }
         i += 1;
     }
+
+    macos_open_events::install_open_handler();
+    macos_open_events::push_initial_paths(initial_open_paths);
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()

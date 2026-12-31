@@ -200,19 +200,42 @@ jobs:
           ls -lh dist/icon/AppIcon.icns
 
       - name: Package InkMark PDF.app bundle and ad-hoc codesign
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag || '' }}
+          PUBLISH_RELEASE: ${{ inputs.publish_release }}
         run: |
           set -euo pipefail
           APP_VERSION=$(python3 - <<'PY'
-          import os, re
+          import os, re, sys
+          ref_type = os.environ.get("GITHUB_REF_TYPE", "")
           ref = os.environ.get("GITHUB_REF_NAME", "")
-          if ref.startswith("v") and len(ref) > 1:
-              print(ref[1:])
-          else:
+          event_name = os.environ.get("EVENT_NAME", "")
+          input_tag = os.environ.get("INPUT_RELEASE_TAG", "").strip()
+          publish_release = os.environ.get("PUBLISH_RELEASE", "").lower() == "true"
+
+          tag_rx = re.compile(r"v(\d+(?:\.\d+){1,2})(?:-[0-9A-Za-z.]+)?")
+          ver = None
+          if ref_type == "tag":
+              m = tag_rx.fullmatch(ref)
+              if m:
+                  ver = m.group(1)
+          elif event_name == "workflow_dispatch" and input_tag:
+              m = tag_rx.fullmatch(input_tag)
+              if m:
+                  ver = m.group(1)
+              elif publish_release:
+                  sys.stderr.write(f"ERROR: Invalid release_tag '{input_tag}' (expected vX.Y or vX.Y.Z)\n")
+                  sys.exit(1)
+
+          if not ver:
               txt = open("crates/pdftools-app/Cargo.toml", encoding="utf-8").read()
-              m = re.search(r'^version\s*=\s*"([^"]+)"', txt, re.M)
-              print(m.group(1) if m else "0.1.0")
+              m = re.search(r'^version\s*=\s*"(\d+(?:\.\d+){1,2})[^"]*"', txt, re.M)
+              ver = m.group(1) if m else "0.1.0"
+          print(ver)
           PY
           )
+          echo "Resolved macOS bundle APP_VERSION=${APP_VERSION}"
           APP="dist/InkMark PDF.app"
           rm -rf "$APP"
           mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
@@ -280,6 +303,8 @@ jobs:
           EOF
 
           plutil -lint "$APP/Contents/Info.plist"
+          PLIST_VER="$(plutil -extract CFBundleShortVersionString raw "$APP/Contents/Info.plist")"
+          test "$PLIST_VER" = "$APP_VERSION"
           codesign --force --deep --sign - "$APP"
           codesign --verify --deep --strict "$APP"
 
@@ -297,6 +322,23 @@ jobs:
             -ov \
             -format UDZO \
             dist/InkMark-PDF-macos-universal.dmg
+
+          hdiutil verify dist/InkMark-PDF-macos-universal.dmg
+          DMG_MNT="$(mktemp -d)"
+          cleanup_dmg() {
+            if [ -d "$DMG_MNT" ]; then
+              hdiutil detach "$DMG_MNT" -quiet >/dev/null 2>&1 || true
+              rmdir "$DMG_MNT" >/dev/null 2>&1 || true
+            fi
+          }
+          trap cleanup_dmg EXIT
+          hdiutil attach dist/InkMark-PDF-macos-universal.dmg -readonly -nobrowse -mountpoint "$DMG_MNT" -quiet
+          test -x "$DMG_MNT/InkMark PDF.app/Contents/MacOS/inkmark-pdf"
+          test -L "$DMG_MNT/Applications"
+          lipo -verify_arch arm64 x86_64 "$DMG_MNT/InkMark PDF.app/Contents/MacOS/inkmark-pdf"
+          codesign --verify --deep --strict "$DMG_MNT/InkMark PDF.app"
+          cleanup_dmg
+          trap - EXIT
 
           cp dist/universal/inkmark-pdf dist/cli-stage/inkmark-pdf-macos-universal/pdftools
           tar -czf dist/pdftools-cli-macos-universal.tar.gz -C dist/cli-stage inkmark-pdf-macos-universal

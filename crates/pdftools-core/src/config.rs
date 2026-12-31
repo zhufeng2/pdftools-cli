@@ -1,5 +1,5 @@
-use crate::models::{ConfigSummary, OcrStatus};
-use crate::ocr::{OcrBackend, RapidOcrBackend};
+use crate::models::ConfigSummary;
+use crate::ocr::describe_ocr_status;
 use serde_json::{Map, Value};
 use std::collections::HashMap;
 use std::fs;
@@ -394,19 +394,7 @@ pub fn summarize_config() -> ConfigSummary {
     let prov = infer_provider_from(None, None, &cfg);
     let model = get_llm_model_from(&prov, &cfg);
     let default_base_url = get_llm_base_url_from(&prov, &cfg);
-    let ocr_backend = RapidOcrBackend::new(None);
-    let ocr_exe = ocr_backend.resolved_exe();
-    let ocr_avail = ocr_backend.is_available();
-    let ocr = OcrStatus {
-        available: ocr_avail,
-        active_backend: if ocr_avail {
-            Some("rapidocr".to_owned())
-        } else {
-            None
-        },
-        active_mode: ocr_backend.describe_mode(),
-        exe_path: ocr_exe.map(|p| p.display().to_string()),
-    };
+    let ocr = describe_ocr_status();
 
     ConfigSummary {
         config_path: path.display().to_string(),

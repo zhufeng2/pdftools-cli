@@ -2215,14 +2215,6 @@ pub fn render_compare(app: &mut InkMarkApp, ui: &mut Ui, ctx: &egui::Context, p:
                 .id_salt("right_toc_scroll")
                 .auto_shrink([false, false])
                 .show(&mut rb_ui, |ui| {
-                    if app.working_nodes.is_empty() {
-                        ui.add_space(60.0);
-                        ui.vertical_centered(|ui| {
-                            ui.label(t_body_sm("暂无目录，点击「自动识别」", p.text_muted));
-                        });
-                        return;
-                    }
-
                     if app.editing_outline {
                         // Compact edit toolbar: [+ 新增] | [导入 .txt] | [导出 .txt]
                         ui.horizontal(|ui| {
@@ -2267,17 +2259,18 @@ pub fn render_compare(app: &mut InkMarkApp, ui: &mut Ui, ctx: &egui::Context, p:
                                     }
                                 }
                             }
-                            if ink_button_sized(
-                                ui,
-                                Some(Icon::Download),
-                                "导出 .txt",
-                                BtnVariant::OutlineSubtle,
-                                26.0,
-                                0.0,
-                                p,
-                            )
-                            .on_hover_text("导出当前目录为制表符分隔的 .txt 文件")
-                            .clicked()
+                            if !app.working_nodes.is_empty()
+                                && ink_button_sized(
+                                    ui,
+                                    Some(Icon::Download),
+                                    "导出 .txt",
+                                    BtnVariant::OutlineSubtle,
+                                    26.0,
+                                    0.0,
+                                    p,
+                                )
+                                .on_hover_text("导出当前目录为制表符分隔的 .txt 文件")
+                                .clicked()
                             {
                                 let suggested = app
                                     .inspect
@@ -2304,6 +2297,14 @@ pub fn render_compare(app: &mut InkMarkApp, ui: &mut Ui, ctx: &egui::Context, p:
                         ui.add_space(4.0);
                         hairline_h(ui, p.outline_variant);
                         ui.add_space(4.0);
+
+                        if app.working_nodes.is_empty() {
+                            ui.add_space(48.0);
+                            ui.vertical_centered(|ui| {
+                                ui.label(t_body_sm("暂无目录条目，可点击上方「新增」或「导入 .txt」", p.text_muted));
+                            });
+                            return;
+                        }
 
                         let total_nodes = app.working_nodes.len();
                         let mut del_idx: Option<usize> = None;
@@ -2412,6 +2413,13 @@ pub fn render_compare(app: &mut InkMarkApp, ui: &mut Ui, ctx: &egui::Context, p:
                             app.working_nodes.remove(i);
                         }
                     } else {
+                        if app.working_nodes.is_empty() {
+                            ui.add_space(60.0);
+                            ui.vertical_centered(|ui| {
+                                ui.label(t_body_sm("暂无目录，点击「自动识别」或「编辑」手动添加", p.text_muted));
+                            });
+                            return;
+                        }
                         ui.spacing_mut().item_spacing.y = 2.0;
                         let mut prev_pdf = 0i32;
                         let mut jump_target: Option<usize> = None;

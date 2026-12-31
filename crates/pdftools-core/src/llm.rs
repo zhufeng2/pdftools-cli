@@ -91,14 +91,22 @@ pub struct LlmClient {
 impl LlmClient {
     pub fn from_config(provider: Option<&str>, model: Option<&str>) -> Self {
         let cfg = load_config().unwrap_or_default();
-        let prov = infer_provider_from(provider, model, &cfg);
+        Self::from_config_map(provider, model, &cfg)
+    }
+
+    pub fn from_config_map(
+        provider: Option<&str>,
+        model: Option<&str>,
+        cfg: &serde_json::Map<String, Value>,
+    ) -> Self {
+        let prov = infer_provider_from(provider, model, cfg);
         let mdl = model
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
-            .unwrap_or_else(|| get_llm_model_from(&prov, &cfg));
-        let base_url = normalize_chat_url(&get_llm_base_url_from(&prov, &cfg));
-        let api_key = get_api_key_from(&prov, &cfg);
+            .unwrap_or_else(|| get_llm_model_from(&prov, cfg));
+        let base_url = normalize_chat_url(&get_llm_base_url_from(&prov, cfg));
+        let api_key = get_api_key_from(&prov, cfg);
         Self {
             provider: prov,
             model: mdl,
@@ -370,10 +378,15 @@ pub fn apply_polish_patch(
         }
         // Only allow LLM page repair if current page is invalid/out-of-range
         let cur_bp = out[idx].book_page.unwrap_or(0);
-        let cur_valid = out[idx].is_roman || (cur_bp >= 1 && cur_bp as usize <= total_pages);
+        let cur_valid = out[idx].is_roman
+            || if out[idx].pdf_page != 0 {
+                out[idx].pdf_page >= 1 && out[idx].pdf_page as usize <= total_pages
+            } else {
+                cur_bp >= 1 && cur_bp as usize <= total_pages
+            };
         if !cur_valid {
             if let Some(p) = arr[2].as_i64() {
-                if p >= 1 && (p as usize) <= total_pages {
+                if (1..=100_000).contains(&p) {
                     out[idx].book_page = Some(p as i32);
                 }
             }
@@ -382,7 +395,7 @@ pub fn apply_polish_patch(
     Ok(out)
 }
 
-pub fn parse_refine_entries(obj: &Value, total_pages: usize) -> Result<Vec<TocNode>, String> {
+pub fn parse_refine_entries(obj: &Value, _total_pages: usize) -> Result<Vec<TocNode>, String> {
     let Some(items) = obj.get("e").and_then(Value::as_array) else {
         return Err("LLM refine 响应缺少 'e' 数组".to_owned());
     };
@@ -399,15 +412,23 @@ pub fn parse_refine_entries(obj: &Value, total_pages: usize) -> Result<Vec<TocNo
         }
         let (book_page, is_roman, roman_label) = match &arr[2] {
             Value::Number(n) => {
-                let p = n.as_i64().unwrap_or(1).clamp(1, total_pages.max(1) as i64) as i32;
-                (Some(p), false, String::new())
+                let Some(p) = n.as_i64() else {
+                    continue;
+                };
+                if !(1..=100_000).contains(&p) {
+                    continue;
+                }
+                (Some(p as i32), false, String::new())
             }
             Value::String(s) => {
                 let trimmed = s.trim();
                 if let Some(rv) = parse_roman(trimmed, 80) {
                     (Some(rv), true, trimmed.to_ascii_lowercase())
                 } else if let Ok(p) = trimmed.parse::<i32>() {
-                    (Some(p.clamp(1, total_pages.max(1) as i32)), false, String::new())
+                    if !(1..=100_000).contains(&p) {
+                        continue;
+                    }
+                    (Some(p), false, String::new())
                 } else {
                     continue;
                 }
@@ -478,5 +499,20 @@ mod tests {
             err,
             "HTTP 400 (ModelNotFound): The model `qwen3.8-flash` does not exist."
         );
+    }
+
+    #[test]
+    fn parse_refine_entries_preserves_book_page_above_total_pages_for_negative_offset() {
+        let obj = json!({
+            "e": [
+                [1, "Chapter 5 Excerpt", 120],
+                [2, "5.1 Sub", "125"],
+                [1, "Invalid Zero", 0]
+            ]
+        });
+        let entries = parse_refine_entries(&obj, 100).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].book_page, Some(120));
+        assert_eq!(entries[1].book_page, Some(125));
     }
 }

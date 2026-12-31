@@ -493,6 +493,10 @@ class InkMarkViewModel(application: Application) : AndroidViewModel(application)
 
     fun saveOutlineLocally(triggerExportAfter: Boolean = false) {
         val session = _uiState.value.session ?: return
+        if (!repo.isNativeEngineAvailable) {
+            showToast("当前为预览模式（未加载 Rust 原生引擎），无法写入书签")
+            return
+        }
         if (session.nodes.isEmpty()) {
             showToast("目录为空")
             return
@@ -607,6 +611,10 @@ class InkMarkViewModel(application: Application) : AndroidViewModel(application)
 
     fun startBatch(retryFailedOnly: Boolean = false) {
         if (_uiState.value.batchRunning) return
+        if (!repo.isNativeEngineAvailable) {
+            showToast("当前为预览模式（未加载 Rust 原生引擎），已禁用批量写入")
+            return
+        }
         val targets = _uiState.value.batchItems.filter {
             if (retryFailedOnly) it.status == BatchItemStatus.ERROR
             else it.status == BatchItemStatus.QUEUED || it.status == BatchItemStatus.ERROR
@@ -614,6 +622,10 @@ class InkMarkViewModel(application: Application) : AndroidViewModel(application)
         if (targets.isEmpty()) {
             showToast("队列无待处理文件")
             return
+        }
+        val initialSettings = _uiState.value.settings
+        if (initialSettings.effectiveLlmMode != "off" && initialSettings.wifiOnly && !repo.isWifiConnected()) {
+            showToast("仅 Wi-Fi 模式：当前非 Wi-Fi，将跳过远程 LLM 仅本地识别")
         }
 
         batchJob?.cancel()
@@ -663,23 +675,49 @@ class InkMarkViewModel(application: Application) : AndroidViewModel(application)
                     displayName = target.name,
                     settings = settings,
                     dryRun = false,
-                    writeOutput = true
+                    writeOutput = true,
+                    force = false
                 )
                 stageAnimator.cancel()
 
                 if (res.isSuccess) {
                     val auto = res.getOrThrow()
-                    updateBatchItem(target.id) {
-                        it.copy(
-                            status = BatchItemStatus.DONE,
-                            stageLabel = "完成",
-                            progress = 1f,
-                            entryCount = auto.nodes.size,
-                            offset = auto.offset,
-                            engineTag = auto.engineTag,
-                            outputPath = auto.writtenPath,
-                            nodes = auto.nodes
-                        )
+                    val writtenFileOk = auto.status == "written" &&
+                        !auto.writtenPath.isNullOrBlank() &&
+                        java.io.File(auto.writtenPath).isFile
+                    if (writtenFileOk) {
+                        updateBatchItem(target.id) {
+                            it.copy(
+                                status = BatchItemStatus.DONE,
+                                stageLabel = "完成",
+                                progress = 1f,
+                                entryCount = auto.nodes.size,
+                                offset = auto.offset,
+                                engineTag = auto.engineTag,
+                                outputPath = auto.writtenPath,
+                                nodes = auto.nodes,
+                                error = null
+                            )
+                        }
+                    } else {
+                        val reviewReason = when (auto.status) {
+                            "aborted_low_confidence" -> "偏移置信度偏低，已拦截写入，请点开复核"
+                            "aborted_out_of_range" -> "存在越界页码，已拦截写入，请点开复核"
+                            else -> "未生成有效输出副本 (${auto.status})，请点开复核"
+                        }
+                        updateBatchItem(target.id) {
+                            it.copy(
+                                status = BatchItemStatus.ERROR,
+                                stageLabel = "待复核",
+                                progress = 1f,
+                                entryCount = auto.nodes.size,
+                                offset = auto.offset,
+                                engineTag = auto.engineTag,
+                                outputPath = null,
+                                nodes = auto.nodes,
+                                error = reviewReason
+                            )
+                        }
                     }
                 } else {
                     updateBatchItem(target.id) {
@@ -792,9 +830,12 @@ class InkMarkViewModel(application: Application) : AndroidViewModel(application)
 
     fun runAuditOnCurrent() {
         val session = _uiState.value.session ?: return
+        val written = session.writtenLocalPath?.takeIf { java.io.File(it).isFile }
+        val targetPath = written ?: session.localPath
+        val targetName = if (written != null) "${session.displayName} (已写入)" else session.displayName
         viewModelScope.launch {
             _uiState.update { it.copy(auditBusy = true) }
-            runAuditOnLocal(session.localPath, session.displayName)
+            runAuditOnLocal(targetPath, targetName)
         }
     }
 
@@ -825,9 +866,12 @@ class InkMarkViewModel(application: Application) : AndroidViewModel(application)
 
     fun runSplitOnCurrent() {
         val session = _uiState.value.session ?: return
+        val written = session.writtenLocalPath?.takeIf { java.io.File(it).isFile }
+        val targetPath = written ?: session.localPath
+        val targetName = if (written != null) "${session.displayName} (已写入)" else session.displayName
         viewModelScope.launch {
             _uiState.update { it.copy(splitBusy = true, splitError = null) }
-            runSplitOnLocal(session.localPath, session.displayName)
+            runSplitOnLocal(targetPath, targetName)
         }
     }
 

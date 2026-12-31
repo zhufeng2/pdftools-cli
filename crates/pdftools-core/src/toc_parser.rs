@@ -1130,11 +1130,13 @@ pub fn parse_toc_text(toc_text: &str) -> Result<Vec<TocNode>, String> {
 
     enum RawLine<'a> {
         Tab {
+            line_no: usize,
             level: usize,
             title: String,
             page_token: &'a str,
         },
         Indented {
+            line_no: usize,
             indent: usize,
             text: &'a str,
         },
@@ -1143,7 +1145,8 @@ pub fn parse_toc_text(toc_text: &str) -> Result<Vec<TocNode>, String> {
     let mut parsed_lines = Vec::new();
     let mut indent_set = std::collections::BTreeSet::new();
 
-    for raw in toc_text.lines() {
+    for (idx, raw) in toc_text.lines().enumerate() {
+        let line_no = idx + 1;
         let stripped = raw.trim();
         if stripped.is_empty() || stripped.starts_with('#') {
             continue;
@@ -1158,6 +1161,7 @@ pub fn parse_toc_text(toc_text: &str) -> Result<Vec<TocNode>, String> {
                     .to_owned();
                 let page_token = tab_parts[tab_parts.len() - 1].trim();
                 parsed_lines.push(RawLine::Tab {
+                    line_no,
                     level: lvl.clamp(1, 6),
                     title,
                     page_token,
@@ -1175,6 +1179,7 @@ pub fn parse_toc_text(toc_text: &str) -> Result<Vec<TocNode>, String> {
         }
         indent_set.insert(indent);
         parsed_lines.push(RawLine::Indented {
+            line_no,
             indent,
             text: stripped,
         });
@@ -1222,17 +1227,21 @@ pub fn parse_toc_text(toc_text: &str) -> Result<Vec<TocNode>, String> {
     for item in parsed_lines {
         match item {
             RawLine::Tab {
+                line_no,
                 level,
                 title,
                 page_token,
             } => {
                 let cleaned = clean_title(&title, false);
                 if cleaned.is_empty() {
-                    return Err(format!("无效目录行（标题为空）: {title}"));
+                    return Err(format!("第 {line_no} 行无效目录（标题为空）: {title}"));
                 }
-                let (pg, is_abs, is_roman, roman_label) = parse_page_tok(page_token)?;
+                let (pg, is_abs, is_roman, roman_label) = parse_page_tok(page_token)
+                    .map_err(|e| format!("第 {line_no} 行{e}"))?;
                 if is_abs && pg < 1 {
-                    continue;
+                    return Err(format!(
+                        "第 {line_no} 行无效绝对页码 '{page_token}'（绝对页码必须 >= 1）"
+                    ));
                 }
                 nodes.push(TocNode {
                     level,
@@ -1246,7 +1255,11 @@ pub fn parse_toc_text(toc_text: &str) -> Result<Vec<TocNode>, String> {
                     source_page: 0,
                 });
             }
-            RawLine::Indented { indent, text } => {
+            RawLine::Indented {
+                line_no,
+                indent,
+                text,
+            } => {
                 let normalized = re_dots.replace_all(text, " ");
                 let normalized = normalized.trim();
                 let (raw_title, page_val, is_abs, is_roman, roman_label) =
@@ -1256,25 +1269,27 @@ pub fn parse_toc_text(toc_text: &str) -> Result<Vec<TocNode>, String> {
                         let num_s = caps.get(3).map(|m| m.as_str()).unwrap_or("0");
                         let v = num_s
                             .parse::<i32>()
-                            .map_err(|_| format!("无效页码: {text}"))?;
+                            .map_err(|_| format!("第 {line_no} 行无效页码: {text}"))?;
                         let abs = !prefix.is_empty();
                         if abs && v < 1 {
-                            continue;
+                            return Err(format!(
+                                "第 {line_no} 行无效绝对页码 '{prefix}{num_s}'（绝对页码必须 >= 1）: {text}"
+                            ));
                         }
                         (raw_t, v, abs, false, String::new())
                     } else if let Some(caps) = re_rom.captures(normalized) {
                         let raw_t = caps.get(1).map(|m| m.as_str()).unwrap_or("");
                         let rom_s = caps.get(2).map(|m| m.as_str()).unwrap_or("");
                         let rv = parse_roman(rom_s, 200)
-                            .ok_or_else(|| format!("无效目录行（缺少有效页码）: {text}"))?;
+                            .ok_or_else(|| format!("第 {line_no} 行无效目录（缺少有效页码）: {text}"))?;
                         (raw_t, rv, false, true, rom_s.to_ascii_lowercase())
                     } else {
-                        return Err(format!("无效目录行（缺少页码）: {text}"));
+                        return Err(format!("第 {line_no} 行无效目录（缺少页码）: {text}"));
                     };
 
                 let title = clean_title(raw_title, false);
                 if title.is_empty() {
-                    return Err(format!("无效目录行（标题为空）: {text}"));
+                    return Err(format!("第 {line_no} 行无效目录（标题为空）: {text}"));
                 }
                 let level = if has_explicit_indent {
                     indent_tiers
@@ -1398,5 +1413,14 @@ Preface iv
         assert_eq!(tnodes[1].level, 2);
         assert!(tnodes[1].is_absolute);
         assert_eq!(tnodes[1].pdf_page, 15);
+    }
+
+    #[test]
+    fn parse_toc_text_rejects_invalid_zero_absolute_page_in_both_formats() {
+        let err_indented = parse_toc_text("First @0\nSecond @7\n").unwrap_err();
+        assert!(err_indented.contains("第 1 行"), "err: {err_indented}");
+
+        let err_tab = parse_toc_text("1\tFirst\t@0\n1\tSecond\t@7\n").unwrap_err();
+        assert!(err_tab.contains("第 1 行"), "err: {err_tab}");
     }
 }

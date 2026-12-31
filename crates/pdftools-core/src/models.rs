@@ -119,6 +119,7 @@ pub struct AutoOptions {
     pub dry_run: bool,
     pub force: bool,
     pub write_page_labels: bool,
+    pub config_dir: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

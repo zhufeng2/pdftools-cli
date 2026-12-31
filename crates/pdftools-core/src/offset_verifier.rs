@@ -37,8 +37,15 @@ fn filter_boxes_to_rois(boxes: &[LineBox], rois: &[Roi]) -> Vec<LineBox> {
         .collect()
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CacheOrigin {
+    Native,
+    Ocr,
+    NativeAfterEmptyOcr,
+}
+
 type CacheKey = (usize, bool, Vec<NormRoiKey>);
-type CacheVal = (Vec<LineBox>, bool);
+type CacheVal = (Vec<LineBox>, CacheOrigin);
 
 pub struct PageCache {
     store: HashMap<CacheKey, CacheVal>,
@@ -60,6 +67,28 @@ impl PageCache {
     }
 
     pub fn get(&self, page: usize, accurate: bool, rois: &[Roi], ocr_only: bool) -> Option<Vec<LineBox>> {
+        self.get_with_origin(page, accurate, rois, ocr_only)
+            .map(|(boxes, _)| boxes)
+    }
+
+    pub fn get_with_origin(
+        &self,
+        page: usize,
+        accurate: bool,
+        rois: &[Roi],
+        ocr_only: bool,
+    ) -> Option<(Vec<LineBox>, bool)> {
+        self.get_with_cache_origin(page, accurate, rois, ocr_only)
+            .map(|(boxes, origin)| (boxes, origin == CacheOrigin::Ocr))
+    }
+
+    fn get_with_cache_origin(
+        &self,
+        page: usize,
+        accurate: bool,
+        rois: &[Roi],
+        ocr_only: bool,
+    ) -> Option<(Vec<LineBox>, CacheOrigin)> {
         let key_rois: Vec<NormRoiKey> = if rois.is_empty() {
             vec![roi_key(FULL_PAGE_ROI)]
         } else {
@@ -68,15 +97,15 @@ impl PageCache {
         let full_key = vec![roi_key(FULL_PAGE_ROI)];
         let acc_cands: &[bool] = if accurate { &[true] } else { &[true, false] };
         for &acc in acc_cands {
-            if let Some((val, is_ocr)) = self.store.get(&(page, acc, key_rois.clone())) {
-                if !ocr_only || *is_ocr {
-                    return Some(val.clone());
+            if let Some((val, origin)) = self.store.get(&(page, acc, key_rois.clone())) {
+                if !ocr_only || *origin == CacheOrigin::Ocr {
+                    return Some((val.clone(), *origin));
                 }
             }
             if key_rois != full_key {
-                if let Some((val, is_ocr)) = self.store.get(&(page, acc, full_key.clone())) {
-                    if !ocr_only || *is_ocr {
-                        return Some(filter_boxes_to_rois(val, rois));
+                if let Some((val, origin)) = self.store.get(&(page, acc, full_key.clone())) {
+                    if !ocr_only || *origin == CacheOrigin::Ocr {
+                        return Some((filter_boxes_to_rois(val, rois), *origin));
                     }
                 }
             }
@@ -85,13 +114,29 @@ impl PageCache {
     }
 
     pub fn put(&mut self, page: usize, boxes: Vec<LineBox>, accurate: bool, rois: &[Roi], from_ocr: bool) {
+        let origin = if from_ocr {
+            CacheOrigin::Ocr
+        } else {
+            CacheOrigin::Native
+        };
+        self.put_with_origin(page, boxes, accurate, rois, origin);
+    }
+
+    fn put_with_origin(
+        &mut self,
+        page: usize,
+        boxes: Vec<LineBox>,
+        accurate: bool,
+        rois: &[Roi],
+        origin: CacheOrigin,
+    ) {
         let key_rois: Vec<NormRoiKey> = if rois.is_empty() {
             vec![roi_key(FULL_PAGE_ROI)]
         } else {
             rois.iter().copied().map(roi_key).collect()
         };
-        self.store.insert((page, accurate, key_rois), (boxes, from_ocr));
-        if from_ocr {
+        self.store.insert((page, accurate, key_rois), (boxes, origin));
+        if origin != CacheOrigin::Native {
             self.ocr_page_ops += 1;
         }
     }
@@ -117,18 +162,38 @@ pub fn get_pages_lines(
     let mut result = BTreeMap::new();
     let mut uncached = Vec::new();
     let mut seen = HashSet::new();
+    let mut any_ocr = false;
     for &p in pages {
         if p < 1 || p > total || !seen.insert(p) {
             continue;
         }
-        if let Some(hit) = cache.get(p, accurate, &eff_rois, force_ocr) {
-            result.insert(p, hit);
+        if let Some((hit, origin)) = cache.get_with_cache_origin(p, accurate, &eff_rois, force_ocr)
+        {
+            let can_upgrade_sparse_native = origin == CacheOrigin::Native
+                && ocr.is_some()
+                && {
+                    let joined: String = hit.iter().map(|b| b.text.as_str()).collect();
+                    joined.chars().count() < 15 || crate::pdf_io::is_corrupted_text_layer(&joined)
+                };
+            if can_upgrade_sparse_native {
+                uncached.push(p);
+            } else {
+                result.insert(p, hit);
+                if origin == CacheOrigin::Ocr {
+                    any_ocr = true;
+                }
+            }
         } else {
             uncached.push(p);
         }
     }
     if uncached.is_empty() {
-        let src = ocr.map(|o| o.name().to_owned()).unwrap_or_else(|| "native".to_owned());
+        let src = if any_ocr {
+            ocr.map(|o| o.name().to_owned())
+                .unwrap_or_else(|| "ocr".to_owned())
+        } else {
+            "native".to_owned()
+        };
         return Ok((result, src));
     }
 
@@ -150,24 +215,39 @@ pub fn get_pages_lines(
         }
     }
 
-    let mut source = "native".to_owned();
     if !need_ocr.is_empty() {
         if let Some(backend) = ocr {
             let ocr_res = backend.ocr_pages(doc, &need_ocr, &eff_rois, fast)?;
             for p in need_ocr {
                 let boxes = ocr_res.get(&p).cloned().unwrap_or_default();
-                if !boxes.is_empty() || !result.contains_key(&p) {
+                let had_native_fallback = result.get(&p).is_some_and(|v| !v.is_empty());
+                if !boxes.is_empty() || !had_native_fallback {
                     result.insert(p, boxes.clone());
+                    cache.put(p, boxes, accurate, &eff_rois, true);
+                    any_ocr = true;
+                } else {
+                    cache.put_with_origin(
+                        p,
+                        result[&p].clone(),
+                        accurate,
+                        &eff_rois,
+                        CacheOrigin::NativeAfterEmptyOcr,
+                    );
                 }
-                cache.put(p, boxes, accurate, &eff_rois, true);
             }
-            source = backend.name().to_owned();
         } else {
             for p in need_ocr {
                 result.entry(p).or_default();
             }
         }
     }
+
+    let source = if any_ocr {
+        ocr.map(|o| o.name().to_owned())
+            .unwrap_or_else(|| "ocr".to_owned())
+    } else {
+        "native".to_owned()
+    };
 
     Ok((result, source))
 }
@@ -355,17 +435,54 @@ pub fn detect_toc_pages(
         let pages: Vec<usize> = (1..=scan_limit).collect();
         let boxes_map = extract_native_page_lines_pdfdoc(doc, &pages);
         let mut scores = BTreeMap::new();
+        let mut sparse_pages = Vec::new();
+        let mut sparse_set = HashSet::new();
         for p in pages {
             let bs = boxes_map.get(&p).cloned().unwrap_or_default();
+            let joined: String = bs.iter().map(|b| b.text.as_str()).collect();
+            let is_sparse =
+                joined.chars().count() < 15 || crate::pdf_io::is_corrupted_text_layer(&joined);
             scores.insert(p, score_toc_page(&bs, total));
-            cache.put(p, bs, true, &[FULL_PAGE_ROI], false);
+            if is_sparse {
+                sparse_pages.push(p);
+                sparse_set.insert(p);
+            } else {
+                cache.put(p, bs, true, &[FULL_PAGE_ROI], false);
+            }
         }
-        let start = scores
+        let mut start = scores
             .iter()
             .find(|(_, s)| s.has_heading && s.long_prose_lines <= 4)
             .or_else(|| scores.iter().find(|(_, s)| s.is_toc))
             .map(|(&p, _)| p);
-        let Some(start_page) = start else {
+
+        // Hybrid PDF fallback: if native pages found no TOC but there are image-only/sparse pages
+        // in the front matter, run OCR on those sparse pages so image TOC pages are detected.
+        if start.is_none() && !sparse_pages.is_empty() {
+            if let Some(backend) = ocr {
+                let (ocr_boxes, _) = get_pages_lines(
+                    doc,
+                    &sparse_pages,
+                    Some(backend),
+                    true,
+                    &[FULL_PAGE_ROI],
+                    true,
+                    cache,
+                )?;
+                for p in &sparse_pages {
+                    let bs = ocr_boxes.get(p).cloned().unwrap_or_default();
+                    scores.insert(*p, score_toc_page(&bs, total));
+                    sparse_set.remove(p);
+                }
+                start = scores
+                    .iter()
+                    .find(|(_, s)| s.has_heading && s.long_prose_lines <= 4)
+                    .or_else(|| scores.iter().find(|(_, s)| s.is_toc))
+                    .map(|(&p, _)| p);
+            }
+        }
+
+        let Some(mut start_page) = start else {
             return Ok(TocDetectResult {
                 found: false,
                 start_page: 0,
@@ -374,13 +491,64 @@ pub fn detect_toc_pages(
             });
         };
         let mut end_page = start_page;
-        let hard_cap = total.min(max_scan_pages.max(start_page + 25));
-        for p in (start_page + 1)..=hard_cap {
-            if let std::collections::btree_map::Entry::Vacant(e) = scores.entry(p) {
+        // A native TOC hit may be a continuation of an image-only TOC.
+        // Stop at the first gap instead of running OCR on all front matter.
+        if let Some(backend) = ocr {
+            for p in (1..start_page).rev() {
+                if !sparse_set.contains(&p) {
+                    break;
+                }
+                let (boxes, _) = get_pages_lines(
+                    doc,
+                    &[p],
+                    Some(backend),
+                    true,
+                    &[FULL_PAGE_ROI],
+                    true,
+                    cache,
+                )?;
+                let lines = boxes.get(&p).map(Vec::as_slice).unwrap_or_default();
+                let score = score_toc_page(lines, total);
+                if !score.is_toc_cont {
+                    break;
+                }
+                scores.insert(p, score);
+                start_page = p;
+            }
+        }
+        let hard_cap = total.min(max_scan_pages.max(end_page + 25));
+        for p in (end_page + 1)..=hard_cap {
+            let mut needs_ocr = sparse_set.remove(&p);
+            scores.entry(p).or_insert_with(|| {
                 let extra = extract_native_page_lines_pdfdoc(doc, &[p]);
                 let bs = extra.get(&p).cloned().unwrap_or_default();
-                e.insert(score_toc_page(&bs, total));
-                cache.put(p, bs, true, &[FULL_PAGE_ROI], false);
+                let joined: String = bs.iter().map(|b| b.text.as_str()).collect();
+                let is_sparse = joined.chars().count() < 15
+                    || crate::pdf_io::is_corrupted_text_layer(&joined);
+                if is_sparse {
+                    needs_ocr = true;
+                } else {
+                    cache.put(p, bs.clone(), true, &[FULL_PAGE_ROI], false);
+                }
+                score_toc_page(&bs, total)
+            });
+            if needs_ocr {
+                if let Some(backend) = ocr {
+                    let (ocr_b, _) = get_pages_lines(
+                        doc,
+                        &[p],
+                        Some(backend),
+                        true,
+                        &[FULL_PAGE_ROI],
+                        true,
+                        cache,
+                    )?;
+                    if let Some(ob) = ocr_b.get(&p) {
+                        if !ob.is_empty() {
+                            scores.insert(p, score_toc_page(ob, total));
+                        }
+                    }
+                }
             }
             if scores.get(&p).is_some_and(|s| s.is_toc_cont) {
                 end_page = p;
@@ -1132,5 +1300,288 @@ mod tests {
         assert_eq!(classify_offset_confidence(1, 3), "medium");
         assert_eq!(classify_offset_confidence(1, 0), "medium");
         assert_eq!(classify_offset_confidence(0, 7), "low");
+    }
+
+    struct EmptyMockOcr;
+    impl OcrBackend for EmptyMockOcr {
+        fn name(&self) -> &str {
+            "mock-ocr"
+        }
+        fn is_available(&self) -> bool {
+            true
+        }
+        fn ocr_pages(
+            &self,
+            _doc: &PdfDoc,
+            pages: &[usize],
+            _rois: &[Roi],
+            _fast: bool,
+        ) -> Result<HashMap<usize, Vec<LineBox>>, String> {
+            Ok(pages.iter().map(|&p| (p, Vec::new())).collect())
+        }
+    }
+
+    fn build_temp_pdf(page_texts: &[&str]) -> std::path::PathBuf {
+        use lopdf::content::{Content, Operation};
+        use lopdf::{Dictionary, Document, Object, Stream, StringFormat};
+
+        let mut doc = Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+        let font_id = doc.add_object(Dictionary::from_iter(vec![
+            ("Type", Object::Name(b"Font".to_vec())),
+            ("Subtype", Object::Name(b"Type1".to_vec())),
+            ("BaseFont", Object::Name(b"Helvetica".to_vec())),
+        ]));
+        let resources_id = doc.add_object(Dictionary::from_iter(vec![(
+            "Font",
+            Object::Dictionary(Dictionary::from_iter(vec![(
+                "F1",
+                Object::Reference(font_id),
+            )])),
+        )]));
+
+        let mut kids = Vec::new();
+        for &text in page_texts {
+            let content = Content {
+                operations: vec![
+                    Operation::new("BT", vec![]),
+                    Operation::new("Tf", vec![Object::Name(b"F1".to_vec()), Object::Integer(12)]),
+                    Operation::new("Td", vec![Object::Integer(72), Object::Integer(720)]),
+                    Operation::new(
+                        "Tj",
+                        vec![Object::String(text.as_bytes().to_vec(), StringFormat::Literal)],
+                    ),
+                    Operation::new("ET", vec![]),
+                ],
+            };
+            let content_id =
+                doc.add_object(Stream::new(Dictionary::new(), content.encode().unwrap()));
+            let page_id = doc.add_object(Dictionary::from_iter(vec![
+                ("Type", Object::Name(b"Page".to_vec())),
+                ("Parent", Object::Reference(pages_id)),
+                (
+                    "MediaBox",
+                    Object::Array(vec![0.into(), 0.into(), 595.into(), 842.into()]),
+                ),
+                ("Resources", Object::Reference(resources_id)),
+                ("Contents", Object::Reference(content_id)),
+            ]));
+            kids.push(Object::Reference(page_id));
+        }
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(Dictionary::from_iter(vec![
+                ("Type", Object::Name(b"Pages".to_vec())),
+                ("Count", Object::Integer(kids.len() as i64)),
+                ("Kids", Object::Array(kids)),
+            ])),
+        );
+        let catalog_id = doc.add_object(Dictionary::from_iter(vec![
+            ("Type", Object::Name(b"Catalog".to_vec())),
+            ("Pages", Object::Reference(pages_id)),
+        ]));
+        doc.trailer.set("Root", Object::Reference(catalog_id));
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let path = std::env::temp_dir().join(format!(
+            "pdftools_ov_test_{}_{nanos}.pdf",
+            std::process::id()
+        ));
+        doc.save(&path).expect("save temp pdf");
+        path
+    }
+
+    #[test]
+    fn empty_ocr_does_not_poison_cached_native_fallback() {
+        // Page 1 has < 15 chars of native text so OCR is attempted, returns empty,
+        // and native fallback must survive into subsequent cached reads.
+        let path = build_temp_pdf(&["Ch1 12"]);
+        let doc = PdfDoc::open(&path).expect("open temp pdf");
+        let ocr = EmptyMockOcr;
+        let mut cache = PageCache::new();
+
+        let (first, src1) = get_pages_lines(
+            &doc,
+            &[1],
+            Some(&ocr),
+            false,
+            &[FULL_PAGE_ROI],
+            false,
+            &mut cache,
+        )
+        .expect("first call");
+        assert!(!first[&1].is_empty(), "expected native fallback boxes");
+        assert_eq!(src1, "native");
+        assert_eq!(cache.ocr_page_ops, 1, "OCR attempt must be counted");
+
+        let (second, src2) = get_pages_lines(
+            &doc,
+            &[1],
+            Some(&ocr),
+            false,
+            &[FULL_PAGE_ROI],
+            false,
+            &mut cache,
+        )
+        .expect("second cached call");
+        assert!(!second[&1].is_empty(), "cached read must keep native fallback");
+        assert_eq!(src2, "native");
+        assert_eq!(cache.ocr_page_ops, 1, "cached hit must not rerun OCR");
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn cached_native_pages_report_native_source_even_with_ocr_backend() {
+        let path = build_temp_pdf(&["Chapter 1 Introduction to Electromagnetic Waveguides 1"]);
+        let doc = PdfDoc::open(&path).expect("open temp pdf");
+        let ocr = EmptyMockOcr;
+        let mut cache = PageCache::new();
+
+        let (_, src1) = get_pages_lines(
+            &doc,
+            &[1],
+            Some(&ocr),
+            false,
+            &[FULL_PAGE_ROI],
+            false,
+            &mut cache,
+        )
+        .expect("first call");
+        assert_eq!(src1, "native");
+
+        let (_, src2) = get_pages_lines(
+            &doc,
+            &[1],
+            Some(&ocr),
+            false,
+            &[FULL_PAGE_ROI],
+            false,
+            &mut cache,
+        )
+        .expect("second cached call");
+        assert_eq!(src2, "native", "cached native pages must not report OCR source");
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    struct HybridContMockOcr;
+    impl OcrBackend for HybridContMockOcr {
+        fn name(&self) -> &str {
+            "mock-hybrid-ocr"
+        }
+        fn is_available(&self) -> bool {
+            true
+        }
+        fn ocr_pages(
+            &self,
+            _doc: &PdfDoc,
+            pages: &[usize],
+            _rois: &[Roi],
+            _fast: bool,
+        ) -> Result<HashMap<usize, Vec<LineBox>>, String> {
+            let mut out = HashMap::new();
+            for &p in pages {
+                if p == 3 {
+                    out.insert(
+                        p,
+                        vec![
+                            LineBox {
+                                text: "Chapter 3 Experiments .... 10".into(),
+                                x: 0.1,
+                                y: 0.2,
+                                w: 0.8,
+                                h: 0.03,
+                                page: p,
+                                confidence: 0.99,
+                            },
+                            LineBox {
+                                text: "Chapter 4 Conclusion .... 15".into(),
+                                x: 0.1,
+                                y: 0.28,
+                                w: 0.8,
+                                h: 0.03,
+                                page: p,
+                                confidence: 0.99,
+                            },
+                            LineBox {
+                                text: "Chapter 5 References .... 20".into(),
+                                x: 0.1,
+                                y: 0.36,
+                                w: 0.8,
+                                h: 0.03,
+                                page: p,
+                                confidence: 0.99,
+                            },
+                        ],
+                    );
+                } else {
+                    out.insert(p, Vec::new());
+                }
+            }
+            Ok(out)
+        }
+    }
+
+    #[test]
+    fn hybrid_pdf_includes_image_page_before_native_toc_and_stops_at_blank() {
+        // The first native TOC heading is on page 4. Only page 3 has OCR entries.
+        let path = build_temp_pdf(&[
+            "Book Title Cover Page Example",
+            "",
+            "",
+            "Contents",
+            "Chapter 6 This is a long body paragraph explaining the fundamentals of the topic.",
+        ]);
+        let doc = PdfDoc::open(&path).expect("open temp pdf");
+        let mut cache = PageCache::new();
+        let det = detect_toc_pages(&doc, false, Some(&HybridContMockOcr), 10, &mut cache)
+            .expect("detect hybrid TOC");
+        drop(doc);
+        let _ = std::fs::remove_file(&path);
+
+        assert!(det.found);
+        assert_eq!((det.start_page, det.end_page), (3, 4));
+    }
+
+    #[test]
+    fn hybrid_pdf_detects_image_toc_continuation_page_within_scan_limit() {
+        // Page 1: cover text; Page 2: native text TOC start; Page 3: image-only (empty text)
+        // TOC continuation inside scan_limit; Page 4: body text.
+        let path = build_temp_pdf(&[
+            "Book Title Cover Page Example",
+            "Contents",
+            "",
+            "Chapter 1 This is a long body paragraph explaining the fundamentals of the topic.",
+        ]);
+        let doc = PdfDoc::open(&path).expect("open temp pdf");
+        let ocr = HybridContMockOcr;
+        let mut cache = PageCache::new();
+
+        let det = detect_toc_pages(&doc, false, Some(&ocr), 10, &mut cache).expect("detect");
+        assert!(det.found, "should detect TOC");
+        assert_eq!(det.start_page, 2);
+        assert_eq!(
+            det.end_page, 3,
+            "must include image-only TOC continuation page 3 inside scan_limit"
+        );
+
+        let (boxes, src) = get_pages_lines(
+            &doc,
+            &[2, 3],
+            Some(&ocr),
+            false,
+            &[FULL_PAGE_ROI],
+            false,
+            &mut cache,
+        )
+        .expect("extract hybrid toc pages");
+        assert_eq!(boxes[&3].len(), 3, "page 3 OCR continuation lines must be extracted");
+        assert_eq!(src, "mock-hybrid-ocr");
+
+        let _ = std::fs::remove_file(&path);
     }
 }

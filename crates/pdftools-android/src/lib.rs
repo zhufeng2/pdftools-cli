@@ -76,20 +76,19 @@ fn opt_non_empty(raw: &str) -> Option<&str> {
     }
 }
 
+fn validate_config_dir(raw: Option<&str>) -> Result<Option<&str>, String> {
+    let Some(dir) = raw.and_then(opt_non_empty) else {
+        return Ok(None);
+    };
+    if dir.contains('\0') {
+        return Err("配置目录包含非法 NUL 字符".to_owned());
+    }
+    Ok(Some(dir))
+}
+
 fn config_file_in_dir(config_dir: &str) -> PathBuf {
     Path::new(config_dir).join(".pdftools-cli.json")
 }
-
-#[cfg(target_os = "android")]
-fn sync_android_config_env(config_dir: Option<&str>) {
-    if let Some(dir) = config_dir.and_then(opt_non_empty) {
-        std::env::set_var("PDFTOOLS_CONFIG_DIR", dir);
-        std::env::set_var("HOME", dir);
-    }
-}
-
-#[cfg(not(target_os = "android"))]
-fn sync_android_config_env(_config_dir: Option<&str>) {}
 
 // =============================================================================
 // Pure-Rust testable JSON dispatchers
@@ -128,7 +127,10 @@ pub fn dispatch_auto(path: &str, options_json: &str) -> String {
         }
     };
 
-    sync_android_config_env(dto.config_dir.as_deref());
+    let config_dir = match validate_config_dir(dto.config_dir.as_deref()) {
+        Ok(v) => v.map(str::to_owned),
+        Err(e) => return err_json(e),
+    };
 
     let opts = AutoOptions {
         output_path: dto.output_path.filter(|s| !s.trim().is_empty()),
@@ -141,6 +143,7 @@ pub fn dispatch_auto(path: &str, options_json: &str) -> String {
         dry_run: dto.dry_run,
         force: dto.force,
         write_page_labels: dto.write_page_labels,
+        config_dir,
     };
 
     match PdfTocService::auto(Path::new(p), &opts) {
@@ -204,10 +207,11 @@ pub fn dispatch_split(path: &str, level: usize, out_dir: Option<&str>) -> String
 }
 
 pub fn dispatch_config_show(config_dir: &str) -> String {
-    let Some(dir) = opt_non_empty(config_dir) else {
-        return ok_json(PdfTocService::config_show());
+    let dir = match validate_config_dir(Some(config_dir)) {
+        Ok(Some(d)) => d,
+        Ok(None) => return ok_json(PdfTocService::config_show()),
+        Err(e) => return err_json(e),
     };
-    sync_android_config_env(Some(dir));
     let path = config_file_in_dir(dir);
     let cfg = load_config_from(&path).unwrap_or_default();
     let mut configured = HashMap::new();
@@ -246,23 +250,26 @@ pub fn dispatch_save_llm_settings(
     base_url: Option<&str>,
     default_llm_mode: Option<&str>,
 ) -> String {
-    let Some(dir) = opt_non_empty(config_dir) else {
-        return match PdfTocService::save_full_llm_settings(
-            provider,
-            api_key.and_then(opt_non_empty),
-            model.and_then(opt_non_empty),
-            base_url.and_then(opt_non_empty),
-            default_llm_mode.and_then(opt_non_empty),
-        ) {
-            Ok(saved) => ok_json(SaveConfigPayload {
-                config_path: saved.display().to_string(),
-                provider: provider.trim().to_ascii_lowercase(),
-            }),
-            Err(e) => err_json(e),
-        };
+    let dir = match validate_config_dir(Some(config_dir)) {
+        Ok(Some(d)) => d,
+        Ok(None) => {
+            return match PdfTocService::save_full_llm_settings(
+                provider,
+                api_key.and_then(opt_non_empty),
+                model.and_then(opt_non_empty),
+                base_url.and_then(opt_non_empty),
+                default_llm_mode.and_then(opt_non_empty),
+            ) {
+                Ok(saved) => ok_json(SaveConfigPayload {
+                    config_path: saved.display().to_string(),
+                    provider: provider.trim().to_ascii_lowercase(),
+                }),
+                Err(e) => err_json(e),
+            };
+        }
+        Err(e) => return err_json(e),
     };
 
-    sync_android_config_env(Some(dir));
     let Some(preset) = provider_preset(provider) else {
         return err_json(format!("未知 LLM 提供商: {provider}"));
     };
@@ -730,5 +737,48 @@ mod tests {
             serde_json::from_str(&dispatch_write_nodes("/a.pdf", None, "[]", 0, false, None))
                 .unwrap();
         assert_eq!(bad_nodes["ok"], Value::Bool(false));
+
+        let nul_show: Value = serde_json::from_str(&dispatch_config_show("bad\0dir")).unwrap();
+        assert_eq!(nul_show["ok"], Value::Bool(false));
+
+        let nul_save: Value = serde_json::from_str(&dispatch_save_llm_settings(
+            "bad\0dir", "qwen", None, None, None, None,
+        ))
+        .unwrap();
+        assert_eq!(nul_save["ok"], Value::Bool(false));
+
+        let nul_auto: Value = serde_json::from_str(&dispatch_auto(
+            "/nonexistent.pdf",
+            r#"{"config_dir":"bad\u0000dir"}"#,
+        ))
+        .unwrap();
+        assert_eq!(nul_auto["ok"], Value::Bool(false));
+    }
+
+    #[test]
+    fn dispatch_config_dirs_are_isolated_without_env_mutation() {
+        let dir_a = make_temp_dir("iso_a");
+        let dir_b = make_temp_dir("iso_b");
+        let env_before = std::env::var("PDFTOOLS_CONFIG_DIR").ok();
+
+        let save_a: Value = serde_json::from_str(&dispatch_save_llm_settings(
+            dir_a.to_str().unwrap(),
+            "qwen",
+            Some("test-key-a"),
+            Some("qwen-plus"),
+            None,
+            Some("always"),
+        ))
+        .unwrap();
+        assert_eq!(save_a["ok"], Value::Bool(true));
+
+        let show_b: Value =
+            serde_json::from_str(&dispatch_config_show(dir_b.to_str().unwrap())).unwrap();
+        assert_eq!(show_b["ok"], Value::Bool(true));
+        assert_eq!(show_b["data"]["configured"]["qwen"], Value::Bool(false));
+        assert_eq!(std::env::var("PDFTOOLS_CONFIG_DIR").ok(), env_before);
+
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
     }
 }
