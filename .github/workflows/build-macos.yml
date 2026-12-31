@@ -335,7 +335,7 @@ jobs:
           hdiutil attach dist/InkMark-PDF-macos-universal.dmg -readonly -nobrowse -mountpoint "$DMG_MNT" -quiet
           test -x "$DMG_MNT/InkMark PDF.app/Contents/MacOS/inkmark-pdf"
           test -L "$DMG_MNT/Applications"
-          lipo -verify_arch arm64 x86_64 "$DMG_MNT/InkMark PDF.app/Contents/MacOS/inkmark-pdf"
+          lipo "$DMG_MNT/InkMark PDF.app/Contents/MacOS/inkmark-pdf" -verify_arch arm64 x86_64
           codesign --verify --deep --strict "$DMG_MNT/InkMark PDF.app"
           cleanup_dmg
           trap - EXIT
